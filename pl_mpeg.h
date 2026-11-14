@@ -15,7 +15,7 @@ Dominic Szablewski - https://phoboslab.org
 
 // This function gets called for each decoded video frame
 void my_video_callback(plm_t *plm, plm_frame_t *frame, void *user) {
-	// Do something with frame->y.data, frame->cr.data, frame->cb.data
+	// Do something with frame->display
 }
 
 // This function gets called for each decoded audio frame
@@ -74,9 +74,11 @@ With the high-level interface you have two options to decode video & audio:
 If you only want to decode video *or* audio through these functions, you should
 disable the other stream (plm_set_{video|audio}_enabled(FALSE))
 
-Video data is decoded into a struct with all 3 planes (Y, Cr, Cb) stored in
-separate buffers. You can either convert this to RGB on the CPU (slow) via the
-plm_frame_to_rgb() function or do it on the GPU with the following matrix:
+Video data is decoded into frame->display: one 384-byte block per macroblock in
+the layout the Dreamcast's YUV converter takes (Cb, Cr, then the four Y blocks),
+with rows display_stride_mbs macroblocks apart. The separate Y, Cr and Cb planes
+of the original library are not allocated (their data pointers are NULL) and the
+plm_frame_to_rgb() family is removed. The colour conversion is BT.601:
 
 mat4 bt601 = mat4(
 	1.16438,  0.00000,  1.59603, -0.87079,
@@ -219,6 +221,8 @@ typedef struct {
 } plm_packet_t;
 
 // Decoded Video Plane
+// Dreamcast: only width and height are filled in. data is NULL; the picture is
+// in plm_frame_t.display.
 // The byte length of the data is width * height. Note that different planes
 // have different sizes: the Luma plane (Y) is double the size of each of
 // the two Chroma planes (Cr, Cb) - i.e. 4 times the byte length.
@@ -793,21 +797,6 @@ int plm_video_has_ended(plm_video_t *self);
 // plm_video_decode() or until the video decoder is destroyed.
 
 plm_frame_t *plm_video_decode(plm_video_t *self);
-
-
-// Convert the YCrCb data of a frame into interleaved R G B data. The stride
-// specifies the width in bytes of the destination buffer. I.e. the number of
-// bytes from one line to the next. The stride must be at least
-// (frame->width * bytes_per_pixel). The buffer pointed to by *dest must have a
-// size of at least (stride * frame->height).
-// Note that the alpha component of the dest buffer is always left untouched.
-
-void plm_frame_to_rgb(plm_frame_t *frame, uint8_t *dest, int stride);
-void plm_frame_to_bgr(plm_frame_t *frame, uint8_t *dest, int stride);
-void plm_frame_to_rgba(plm_frame_t *frame, uint8_t *dest, int stride);
-void plm_frame_to_bgra(plm_frame_t *frame, uint8_t *dest, int stride);
-void plm_frame_to_argb(plm_frame_t *frame, uint8_t *dest, int stride);
-void plm_frame_to_abgr(plm_frame_t *frame, uint8_t *dest, int stride);
 
 
 // -----------------------------------------------------------------------------
@@ -3411,6 +3400,7 @@ struct plm_video_t {
 	plm_video_slice_callback slice_callback;   // after the hot data so nothing above moves
 	void *slice_callback_user_data;
 	int display_stride_exact;
+	size_t frame_pad;        // unused bytes in front of each frame in frames_data
 	void *alloc_base;        // what to free: the struct sits at a chosen data-cache offset inside it
 };
 
@@ -4068,9 +4058,6 @@ __asm__(
 
 
 
-static inline uint8_t plm_clamp(int n) {
-	return clamp_table[n];
-}
 
 int plm_video_decode_sequence_header(plm_video_t *self);
 void plm_video_init_frame(plm_video_t *self, plm_frame_t *frame, uint8_t *base);
@@ -5141,10 +5128,7 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	self->chroma_height = self->mb_height << 3;
 
 
-	// Allocate one big chunk of data for all 3 frames = 9 planes
-	size_t luma_plane_size = self->luma_width * self->luma_height;
-	size_t chroma_plane_size = self->chroma_width * self->chroma_height;
-	size_t frame_data_size = (luma_plane_size + 2 * chroma_plane_size);
+	// Allocate one big chunk of data for all 3 frames
 
 	// Display rows (macroblock layout) are display_stride_mbs macroblocks apart: the texture's width
 	// in macroblocks (next power of two), so the player can send a whole frame to the PVR YUV
@@ -5157,7 +5141,16 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	}
 	self->display_stride_mbs = self->display_stride_exact ? self->mb_width : stride;
 	size_t display_size = (size_t)self->mb_height * (size_t)stride * 384;
-	size_t frame_bytes = frame_data_size + display_size;
+	// The three frames must not sit at the same offsets of the 16 KB direct-mapped data cache:
+	// a macroblock and its reference would then evict each other (measured: 2 to 3 ms per
+	// 640x480 picture). The pad in front of each frame keeps them apart; its size is that of
+	// the Y, Cr and Cb planes this library once kept there, cut to the cache size.
+	size_t frame_pad = ((size_t)self->mb_size * 384) & 16383;
+	if (frame_pad == 0) {
+		frame_pad = 0x800;
+	}
+	self->frame_pad = frame_pad;
+	size_t frame_bytes = frame_pad + display_size;
 
 	// DCL DIFF
 	self->frames_data = (uint8_t *)PLM_MEMALIGN(32, frame_bytes * 3);
@@ -5176,25 +5169,24 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 }
 
 void plm_video_init_frame(plm_video_t *self, plm_frame_t *frame, uint8_t *base) {
-	size_t luma_plane_size = self->luma_width * self->luma_height;
-	size_t chroma_plane_size = self->chroma_width * self->chroma_height;
-
+	// The decoder writes `display` only. The separate Y, Cr and Cb planes are not allocated:
+	// their sizes are kept, their data pointers are NULL.
 	frame->width = self->width;
 	frame->height = self->height;
 	frame->y.width = self->luma_width;
 	frame->y.height = self->luma_height;
-	frame->y.data = base;
+	frame->y.data = NULL;
 
 	frame->cr.width = self->chroma_width;
 	frame->cr.height = self->chroma_height;
-	frame->cr.data = base + luma_plane_size;
+	frame->cr.data = NULL;
 
 	frame->cb.width = self->chroma_width;
 	frame->cb.height = self->chroma_height;
-	frame->cb.data = base + luma_plane_size + chroma_plane_size;
+	frame->cb.data = NULL;
 
 	// DCL DIFF
-	frame->display = (uint32_t *)(base + luma_plane_size + chroma_plane_size * 2);
+	frame->display = (uint32_t *)(base + self->frame_pad);
 	frame->display_stride_mbs = (unsigned int)self->display_stride_mbs;
 }
 
@@ -5890,7 +5882,6 @@ PLM_HOT void plm_video_copy_macroblock(
 	dest -= 32;
 	__asm__("pref @%0" : : "r"(dest));
 	dw = dw_real;
-	src = reference->cb.data;
 	dw >>= 1;
 	dh >>= 1;
 	motion_h /= 2;
@@ -5900,7 +5891,7 @@ PLM_HOT void plm_video_copy_macroblock(
 	odd_h = (motion_h & 1) == 1;
 	odd_v = (motion_v & 1) == 1;
 	si = vp * dw + hp;
-	uint8_t *src_cr = reference->cr.data;
+	uint8_t *src_cr;
 	uint8_t uscratch[9 * 16] __attribute__((aligned(8)));
 	uint8_t vscratch[9 * 16] __attribute__((aligned(8)));
 	plm_mb_gather_chroma(reference->display, (int)reference->display_stride_mbs, hp, vp, 8 + odd_v, ((hp & 7) | odd_h) ? 2 : 1, uscratch, vscratch);
@@ -6195,53 +6186,6 @@ PLM_HOT static void plm_video_output_block(plm_video_t *self, int block, uint32_
 	}
 }
 
-// YCbCr conversion following the BT.601 standard:
-// https://infogalactic.com/info/YCbCr#ITU-R_BT.601_conversion
-
-#define PLM_PUT_PIXEL(RI, GI, BI, Y_OFFSET, DEST_OFFSET) \
-	y = ((frame->y.data[y_index + Y_OFFSET]-16) * 76309) >> 16; \
-	dest[d_index + DEST_OFFSET + RI] = plm_clamp(y + r); \
-	dest[d_index + DEST_OFFSET + GI] = plm_clamp(y - g); \
-	dest[d_index + DEST_OFFSET + BI] = plm_clamp(y + b);
-
-#define PLM_DEFINE_FRAME_CONVERT_FUNCTION(NAME, BYTES_PER_PIXEL, RI, GI, BI) \
-	void NAME(plm_frame_t *frame, uint8_t *dest, int stride) { \
-		int cols = frame->width >> 1; \
-		int rows = frame->height >> 1; \
-		int yw = frame->y.width; \
-		int cw = frame->cb.width; \
-		for (int row = 0; row < rows; row++) { \
-			int c_index = row * cw; \
-			int y_index = row * 2 * yw; \
-			int d_index = row * 2 * stride; \
-			for (int col = 0; col < cols; col++) { \
-				int y; \
-				int cr = frame->cr.data[c_index] - 128; \
-				int cb = frame->cb.data[c_index] - 128; \
-				int r = (cr * 104597) >> 16; \
-				int g = (cb * 25674 + cr * 53278) >> 16; \
-				int b = (cb * 132201) >> 16; \
-				PLM_PUT_PIXEL(RI, GI, BI, 0,      0); \
-				PLM_PUT_PIXEL(RI, GI, BI, 1,      BYTES_PER_PIXEL); \
-				PLM_PUT_PIXEL(RI, GI, BI, yw,     stride); \
-				PLM_PUT_PIXEL(RI, GI, BI, yw + 1, stride + BYTES_PER_PIXEL); \
-				c_index += 1; \
-				y_index += 2; \
-				d_index += 2 * BYTES_PER_PIXEL; \
-			} \
-		} \
-	}
-
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_rgb,  3, 0, 1, 2)
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_bgr,  3, 2, 1, 0)
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_rgba, 4, 0, 1, 2)
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_bgra, 4, 2, 1, 0)
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_argb, 4, 1, 2, 3)
-PLM_DEFINE_FRAME_CONVERT_FUNCTION(plm_frame_to_abgr, 4, 3, 2, 1)
-
-
-#undef PLM_PUT_PIXEL
-#undef PLM_DEFINE_FRAME_CONVERT_FUNCTION
 
 
 
