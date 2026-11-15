@@ -55,18 +55,17 @@ struct mpeg_player_t {
     int snd_volume;
     bool snd_started;
 
-    pvr_poly_hdr_t hdr;
     pvr_vertex_t vert[4];
 
-    pvr_ptr_t texture;
     int width;
     int height;
     bool loop;
     bool dma_busy;
 
-    /* Frame queue (see mpeg_play_queued): each queued frame has its own texture; q_tex[0] is `texture`. */
+    /* Textures and their polygon headers. Without a frame queue there is one, slot 0; with one
+       (see mpeg_play_queued) each queued frame has its own. */
     int q_depth;                              /* frames kept decoded ahead; 0: the plain play loop */
-    int q_slots;                              /* textures in the ring: q_depth + 1 */
+    int q_slots;                              /* textures: q_depth + 1 */
     int q_head;                               /* slot of the next frame to show */
     int q_count;                              /* uploaded frames not shown yet */
     pvr_ptr_t q_tex[MPEG_QUEUE_MAX + 1];
@@ -104,7 +103,7 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
 static int setup_audio(mpeg_player_t *player);
 static int pcm_ring_decode_one(mpeg_player_t *player);
 static int pcm_ring_decode_ahead(mpeg_player_t *player);
-static void mpeg_upload_frame_wait_decoding(mpeg_player_t *player);
+static void mpeg_upload_wait(mpeg_player_t *player, bool decode_audio);
 static mpeg_play_result_t mpeg_play_queued(mpeg_player_t *player, const mpeg_cancel_options_t *cancel_options);
 
 /* Background thread for reading the MPEG file so we don't block the main thread */
@@ -160,8 +159,7 @@ static void *mpeg_reader_thread(void *param) {
 }
 
 /* Called when the decoder needs more data. Fills the decoder's buffer completely, waiting for
-   the reader thread if it has to. It must not return early (except at end of file): pl_mpeg
-   would then decode a picture or audio frame with its end cut off. */
+   the reader thread if it has to. It must not return early (except at end of file). */
 static void mpeg_reader_load(plm_buffer_t *buf, void *user) {
     mpeg_reader_t *reader = (mpeg_reader_t *)user;
 
@@ -330,14 +328,38 @@ static inline void sound_stream_reset(mpeg_player_t *player) {
     player->pcm_ring_eof = false;
 }
 
+/* Start the sound and the playback clock together: the audio starts playing when
+   snd_stream_start() returns, so the video clock starts there too */
+static void mpeg_clock_start(mpeg_player_t *player) {
+    snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
+    player->snd_started = true;
+    player->start_time = timer_ns_gettime64();
+}
+
+/* Stop the sound and the playback clock */
+static void mpeg_clock_stop(mpeg_player_t *player) {
+    sound_stream_reset(player);
+    player->start_time = 0;
+}
+
+/* Decode the first frame into player->frame, then start the sound and the clock.
+   Returns false if the video has no frame. */
+static bool mpeg_start_playback(mpeg_player_t *player) {
+    player->frame = plm_decode_video(player->decoder);
+    if(!player->frame)
+        return false;
+
+    mpeg_clock_start(player);
+    return true;
+}
+
 #ifndef MPEG_SKIP_TO_INTRA_LATE
-#define MPEG_SKIP_TO_INTRA_LATE 0.15   /* seconds behind before jumping to the next I-picture */
+#define MPEG_SKIP_TO_INTRA_LATE 0.15   /* Seconds behind before jumping to the next I-picture */
 #endif
 
-/* Skip pictures when the video falls behind the audio, so it catches back up */
-static void mpeg_update_frame_dropping(mpeg_player_t *player, double playback_time) {
+/* Skip pictures when the video is `late` seconds behind the audio, so it catches back up */
+static void mpeg_update_frame_dropping(mpeg_player_t *player, double late) {
     double period = 1.0 / plm_get_framerate(player->decoder);
-    double late = playback_time - player->frame->time;
 
     /* More than a frame behind: skip B-pictures (if the video has any) */
     plm_set_video_skip_b_frames(player->decoder, late > period);
@@ -432,16 +454,9 @@ static bool mpeg_player_init(mpeg_player_t *player, const mpeg_player_options_t 
     return true;
 }
 
-mpeg_player_t *mpeg_player_create_ex(const char *filename, const mpeg_player_options_t *options) {
-    mpeg_player_t *player = NULL;
-    const mpeg_player_options_t *opts = options ? options : &MPEG_PLAYER_OPTIONS_DEFAULT;
-
-    if(!filename) {
-        fprintf(stderr, "filename is NULL\n");
-        return NULL;
-    }
-
-    player = (mpeg_player_t *)MPEG_MALLOC(sizeof(mpeg_player_t));
+/* A zeroed player with no sound stream yet, or NULL */
+static mpeg_player_t *mpeg_player_alloc(void) {
+    mpeg_player_t *player = (mpeg_player_t *)MPEG_MALLOC(sizeof(mpeg_player_t));
     if(!player) {
         fprintf(stderr, "Out of memory for player\n");
         return NULL;
@@ -450,11 +465,12 @@ mpeg_player_t *mpeg_player_create_ex(const char *filename, const mpeg_player_opt
     MPEG_MEMZERO(player, sizeof(mpeg_player_t));
     player->snd_hnd = SND_STREAM_INVALID;
 
-    if(opts->read_ahead)
-        player->decoder = mpeg_reader_open(filename, opts->read_ahead, &player->reader);
-    else
-        player->decoder = plm_create_with_filename(filename);
+    return player;
+}
 
+/* Finish creating a player once its decoder has been opened (player->decoder is NULL if that
+   failed). Returns the player, or NULL with the player destroyed. */
+static mpeg_player_t *mpeg_player_finish_create(mpeg_player_t *player, const mpeg_player_options_t *opts) {
     if(!player->decoder) {
         fprintf(stderr, "Out of memory for player->decoder\n");
         mpeg_player_destroy(player);
@@ -467,8 +483,27 @@ mpeg_player_t *mpeg_player_create_ex(const char *filename, const mpeg_player_opt
     return player;
 }
 
+mpeg_player_t *mpeg_player_create_ex(const char *filename, const mpeg_player_options_t *options) {
+    const mpeg_player_options_t *opts = options ? options : &MPEG_PLAYER_OPTIONS_DEFAULT;
+
+    if(!filename) {
+        fprintf(stderr, "filename is NULL\n");
+        return NULL;
+    }
+
+    mpeg_player_t *player = mpeg_player_alloc();
+    if(!player)
+        return NULL;
+
+    if(opts->read_ahead)
+        player->decoder = mpeg_reader_open(filename, opts->read_ahead, &player->reader);
+    else
+        player->decoder = plm_create_with_filename(filename);
+
+    return mpeg_player_finish_create(player, opts);
+}
+
 mpeg_player_t *mpeg_player_create_memory_ex(unsigned char *memory, const size_t length, const mpeg_player_options_t *options) {
-    mpeg_player_t *player = NULL;
     const mpeg_player_options_t *opts = options ? options : &MPEG_PLAYER_OPTIONS_DEFAULT;
 
     if(!memory) {
@@ -476,26 +511,13 @@ mpeg_player_t *mpeg_player_create_memory_ex(unsigned char *memory, const size_t 
         return NULL;
     }
 
-    player = (mpeg_player_t *)MPEG_MALLOC(sizeof(mpeg_player_t));
-    if(!player) {
-        fprintf(stderr, "Out of memory for player\n");
+    mpeg_player_t *player = mpeg_player_alloc();
+    if(!player)
         return NULL;
-    }
-
-    MPEG_MEMZERO(player, sizeof(mpeg_player_t));
-    player->snd_hnd = SND_STREAM_INVALID;
 
     player->decoder = plm_create_with_memory(memory, length, 1);
-    if(!player->decoder) {
-        fprintf(stderr, "Out of memory for player->decoder\n");
-        mpeg_player_destroy(player);
-        return NULL;
-    }
 
-    if(!mpeg_player_init(player, opts))
-        return NULL;
-
-    return player;
+    return mpeg_player_finish_create(player, opts);
 }
 
 mpeg_player_t *mpeg_player_create(const char *filename) {
@@ -532,7 +554,7 @@ const pvr_poly_hdr_t *mpeg_player_get_texture_hdr(mpeg_player_t *player) {
     if(!player)
         return NULL;
 
-    return &player->hdr;
+    return &player->q_hdr[0];
 }
 
 void mpeg_player_get_uv_scale(mpeg_player_t *player, float *u_scale, float *v_scale) {
@@ -582,16 +604,11 @@ void mpeg_player_destroy(mpeg_player_t *player) {
     /* Wait for any frame DMA in flight before freeing the textures and buffers it uses */
     mpeg_upload_frame_wait(player);
 
-    /* Free the queue texture slots */
-    for(int i = 1; i < player->q_slots; i++) {
+    /* Free the textures */
+    for(int i = 0; i < player->q_slots; i++) {
         if(player->q_tex[i])
             MPEG_PVR_FREE(player->q_tex[i]);
         player->q_tex[i] = NULL;
-    }
-
-    if(player->texture) {
-        MPEG_PVR_FREE(player->texture);
-        player->texture = NULL;
     }
 
     /* Put the PVR's texture stride back as it was */
@@ -637,16 +654,11 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
     /* First frame, then the sound, then the clock: the audio starts playing when
        snd_stream_start returns, so the video clock starts there too. */
     sound_stream_reset(player);
-    player->frame = plm_decode_video(player->decoder);
-    if(!player->frame) {
+    if(!mpeg_start_playback(player)) {
         /* Reset some stuff */
         sound_stream_reset(player);
         return MPEG_PLAY_ERROR;
     }
-
-    snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-    player->snd_started = true;
-    player->start_time = timer_ns_gettime64();
 
     /* Average time to show a frame; frames start this much early so they appear on time */
     double lead = 0.0;
@@ -684,7 +696,7 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
             }
 
             /* While the DMA is not finished, decode some audio frames */
-            mpeg_upload_frame_wait_decoding(player);
+            mpeg_upload_wait(player, true);
 
             pvr_list_begin(player->list_type);
 
@@ -716,23 +728,16 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
 
                 /* We are looping. Reset and restart */
                 mpeg_player_reset(player);
-                player->frame = plm_decode_video(player->decoder);
-                if(!player->frame) {
+                if(!mpeg_start_playback(player)) {
                     result = MPEG_PLAY_ERROR;
                     goto finish;
                 }
-
-                snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-                player->snd_started = true;
-                player->start_time = timer_ns_gettime64();
             }
         }
     }
 
 finish:
-    /* Reset some stuff */
-    sound_stream_reset(player);
-    player->start_time = 0;
+    mpeg_clock_stop(player);
 
     return result;
 }
@@ -763,13 +768,8 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
         /* Prime the first frame, then start the sound and the clock together */
         sound_stream_reset(player);
         player->step_next_decoded = false;
-        player->frame = plm_decode_video(player->decoder);
-        if(!player->frame)
+        if(!mpeg_start_playback(player))
             return MPEG_DECODE_EOF;
-
-        snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-        player->snd_started = true;
-        player->start_time = timer_ns_gettime64();
 
         /* Poll first thing as well since we have a video frame ready */
         snd_stream_poll(player->snd_hnd);
@@ -820,8 +820,8 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
 
         /* Wait for the upload DMA, since the next frame may reuse the buffer
            it reads, then skip pictures if the video has fallen behind */
-        mpeg_upload_frame_wait_decoding(player);
-        mpeg_update_frame_dropping(player, playback_time);
+        mpeg_upload_wait(player, true);
+        mpeg_update_frame_dropping(player, playback_time - player->frame->time);
         next = plm_decode_video(player->decoder);
     }
 
@@ -831,33 +831,26 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
 
     /* Are we looping? */
     if(!player->loop) {
-        sound_stream_reset(player);
-        player->start_time = 0;
+        mpeg_clock_stop(player);
         return MPEG_DECODE_EOF;
     }
 
     /* We are Looping. Reset and restart (first frame, sound, clock) */
     mpeg_player_reset(player);
-    player->frame = plm_decode_video(player->decoder);
-    if(!player->frame) {
+    if(!mpeg_start_playback(player)) {
         sound_stream_reset(player);
         return MPEG_DECODE_EOF;
     }
 
-    snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-    player->snd_started = true;
-    player->start_time = timer_ns_gettime64();
-
     return mpeg_step_frame(player);
 }
 
-int mpeg_upload_frame_start(mpeg_player_t *player) {
-    if(!player || !player->frame)
-        return 0;
-
+/* Start sending `frame` to the YUV converter. Returns 1 if a DMA was started, 0 if the frame
+   was sent with store queues before returning. */
+static int mpeg_upload_start(mpeg_player_t *player, const plm_frame_t *frame) {
     /* Video size in macroblocks (16x16) */
-    const uint32_t video_blocks_w = player->frame->y.width  >> 4;
-    const uint32_t video_blocks_h = player->frame->y.height >> 4;
+    const uint32_t video_blocks_w = frame->y.width  >> 4;
+    const uint32_t video_blocks_h = frame->y.height >> 4;
 
     /*
      * PVR YUV converter stride (in macroblocks).
@@ -868,12 +861,12 @@ int mpeg_upload_frame_start(mpeg_player_t *player) {
      *   → stride = 512 / 16 = 32 macroblocks
      */
     const uint32_t pvr_blocks_per_row = player->row_width >> 4;
-    const uint32_t stride = player->frame->display_stride_mbs;
+    const uint32_t stride = frame->display_stride_mbs;
 
     /* Send the whole frame in one DMA */
     if(stride == pvr_blocks_per_row && !player->dma_busy) {
         size_t bytes = (size_t)video_blocks_h * (size_t)pvr_blocks_per_row * MPEG_MB_BYTES;
-        if(pvr_dma_yuv_conv(player->frame->display, bytes, false, NULL, NULL) == 0) {
+        if(pvr_dma_yuv_conv(frame->display, bytes, false, NULL, NULL) == 0) {
             player->dma_busy = true;
             return 1;
         }
@@ -887,7 +880,7 @@ int mpeg_upload_frame_start(mpeg_player_t *player) {
     /* Store queue sends per macroblock */
     const uint32_t mb_sq_iters = MPEG_MB_BYTES / MPEG_SQ_BYTES;
 
-    uint32_t *src = player->frame->display;
+    uint32_t *src = frame->display;
     uint32_t *d = SQ_MASK_DEST((void *)PVR_TA_YUV_CONV);
     sq_lock((void *)PVR_TA_YUV_CONV);
 
@@ -906,27 +899,29 @@ int mpeg_upload_frame_start(mpeg_player_t *player) {
     return 0;
 }
 
-void mpeg_upload_frame_wait(mpeg_player_t *player) {
-    if(!player || !player->dma_busy)
-        return;
+int mpeg_upload_frame_start(mpeg_player_t *player) {
+    if(!player || !player->frame)
+        return 0;
 
-    while(!pvr_dma_ready())
-        thd_pass();
-
-    player->dma_busy = false;
+    return mpeg_upload_start(player, player->frame);
 }
 
-/* The same wait, decoding audio into the PCM ring instead of spinning */
-static void mpeg_upload_frame_wait_decoding(mpeg_player_t *player) {
+/* Wait for the upload DMA to finish. With decode_audio, audio is decoded into the PCM ring
+   meanwhile instead of spinning. */
+static void mpeg_upload_wait(mpeg_player_t *player, bool decode_audio) {
     if(!player || !player->dma_busy)
         return;
 
     while(!pvr_dma_ready()) {
-        if(!pcm_ring_decode_ahead(player))
+        if(!decode_audio || !pcm_ring_decode_ahead(player))
             thd_pass();
     }
 
     player->dma_busy = false;
+}
+
+void mpeg_upload_frame_wait(mpeg_player_t *player) {
+    mpeg_upload_wait(player, false);
 }
 
 void mpeg_upload_frame(mpeg_player_t *player) {
@@ -959,11 +954,11 @@ void mpeg_upload_frame(mpeg_player_t *player) {
     if(mpeg_upload_frame_start(player) &&
        player->decoder->video_decoder->frame_current.display != shown_buf) {
         double playback_time = (timer_ns_gettime64() - player->start_time) * 1e-9;
-        mpeg_update_frame_dropping(player, playback_time + player->step_upload);
+        mpeg_update_frame_dropping(player, playback_time + player->step_upload - player->frame->time);
         player->step_next = plm_decode_video(player->decoder);
         player->step_next_decoded = true;
     }
-    mpeg_upload_frame_wait_decoding(player);
+    mpeg_upload_wait(player, true);
 
     /* How long the upload took: the next frames are handed out that much early (at most a
        twentieth of a second) */
@@ -977,7 +972,7 @@ void mpeg_draw_frame(mpeg_player_t *player) {
     if(!player || !player->frame)
         return;
 
-    pvr_prim(&player->hdr, sizeof(pvr_poly_hdr_t));
+    pvr_prim(&player->q_hdr[0], sizeof(pvr_poly_hdr_t));
 
     pvr_prim(&player->vert[0], sizeof(pvr_vertex_t));
     pvr_prim(&player->vert[1], sizeof(pvr_vertex_t));
@@ -1027,62 +1022,44 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
         plm_video_set_display_stride_exact(player->decoder->video_decoder, 1);
     }
 
-    player->texture = MPEG_PVR_MALLOC(player->row_width * player->texture_height * 2);
-    if(!player->texture) {
+    /* One texture, plus one per queued frame as far as video memory allows. Each is cleared
+       to black and gets its own polygon header. */
+    size_t tex_bytes = player->row_width * player->texture_height * 2;
+    int want = opts->frame_queue > MPEG_QUEUE_MAX ? MPEG_QUEUE_MAX : opts->frame_queue;
+    player->q_slots = 0;
+    while(player->q_slots < want + 1) {
+        pvr_ptr_t texture = MPEG_PVR_MALLOC(tex_bytes);
+        if(!texture)
+            break;
+
+        sq_set16(texture, MPEG_YUV422_BLACK, tex_bytes);
+
+        pvr_poly_cxt_t cxt;
+        pvr_poly_cxt_txr(&cxt, player->list_type,
+                         txr_flags,
+                         player->texture_width, player->texture_height,
+                         texture, opts->filter_mode);
+
+        /* Clamp, so the bilinear filter does not wrap around at the top and left edges and blend
+           in texels from the far side of the texture (a dark line when the video is scaled up) */
+        cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
+
+        pvr_poly_compile(&player->q_hdr[player->q_slots], &cxt);
+        player->q_tex[player->q_slots++] = texture;
+    }
+
+    if(player->q_slots == 0) {
         fprintf(stderr, "Failed to allocate PVR memory!\n");
         return -1;
     }
+    player->q_depth = player->q_slots - 1;
 
-    /* Set SQ to YUV converter. */
-    PVR_SET(PVR_YUV_ADDR, (((uint32_t)player->texture) & 0xffffff));
-    /* Divide texture width and texture height by 16 and subtract 1.
-       The actual values to set are 1, 3, 7, 15, 31, 63. */
+    /* Point the YUV converter at the first texture, and tell it the texture's size: width and
+       height divided by 16, minus 1 */
+    PVR_SET(PVR_YUV_ADDR, (((uint32_t)player->q_tex[0]) & 0xffffff));
     PVR_SET(PVR_YUV_CFG, (((player->texture_height >> 4) - 1) << 8) |
                           ((player->row_width >> 4) - 1));
     PVR_GET(PVR_YUV_CFG);
-
-    /* Clear the texture to black */
-    sq_set16(player->texture, MPEG_YUV422_BLACK, player->row_width * player->texture_height * 2);
-
-    pvr_poly_cxt_t cxt;
-    pvr_poly_cxt_txr(&cxt, player->list_type,
-                     txr_flags,
-                     player->texture_width, player->texture_height,
-                     player->texture,
-                     opts->filter_mode);
-
-    /* Clamp, so the bilinear filter does not wrap around at the top and left edges and blend
-       in texels from the far side of the texture (a dark line when the video is scaled up) */
-    cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
-    pvr_poly_compile(&player->hdr, &cxt);
-
-    player->q_tex[0] = player->texture;
-    player->q_hdr[0] = player->hdr;
-    player->q_slots = 1;
-    player->q_depth = 0;
-
-    /* Frame queue enabled: one extra texture per queued frame, as many as video memory allows */
-    if(opts->frame_queue > 0) {
-        size_t tex_bytes = player->row_width * player->texture_height * 2;
-        int want = opts->frame_queue > MPEG_QUEUE_MAX ? MPEG_QUEUE_MAX : opts->frame_queue;
-        while(player->q_slots < want + 1) {
-            pvr_ptr_t q_texture = MPEG_PVR_MALLOC(tex_bytes);
-            if(!q_texture)
-                break;
-
-            sq_set16(q_texture, MPEG_YUV422_BLACK, tex_bytes);
-            pvr_poly_cxt_txr(&cxt, player->list_type,
-                             txr_flags,
-                             player->texture_width, player->texture_height,
-                             q_texture, opts->filter_mode);
-            cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
-
-            pvr_poly_compile(&player->q_hdr[player->q_slots], &cxt);
-            player->q_tex[player->q_slots++] = q_texture;
-        }
-
-        player->q_depth = player->q_slots - 1;
-    }
 
     /* Stop half a texel short of the right and bottom edges, so the filter does not reach the
        texels beyond the picture (padding macroblocks on the right, unused rows below). */
@@ -1094,41 +1071,18 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
     float bottom = screen_y + screen_height;
     int color = PVR_PACK_COLOR(1.0f, 1.0f, 1.0f, 1.0f);
 
-    player->vert[0].x = left;
-    player->vert[0].y = top;
-    player->vert[0].z = 1.0f;
-    player->vert[0].u = 0.0f;
-    player->vert[0].v = 0.0f;
-    player->vert[0].argb = color;
-    player->vert[0].oargb = 0;
-    player->vert[0].flags = PVR_CMD_VERTEX;
-
-    player->vert[1].x = right;
-    player->vert[1].y = top;
-    player->vert[1].z = 1.0f;
-    player->vert[1].u = u;
-    player->vert[1].v = 0.0f;
-    player->vert[1].argb = color;
-    player->vert[1].oargb = 0;
-    player->vert[1].flags = PVR_CMD_VERTEX;
-
-    player->vert[2].x = left;
-    player->vert[2].y = bottom;
-    player->vert[2].z = 1.0f;
-    player->vert[2].u = 0.0f;
-    player->vert[2].v = v;
-    player->vert[2].argb = color;
-    player->vert[2].oargb = 0;
-    player->vert[2].flags = PVR_CMD_VERTEX;
-
-    player->vert[3].x = right;
-    player->vert[3].y = bottom;
-    player->vert[3].z = 1.0f;
-    player->vert[3].u = u;
-    player->vert[3].v = v;
-    player->vert[3].argb = color;
-    player->vert[3].oargb = 0;
-    player->vert[3].flags = PVR_CMD_VERTEX_EOL;
+    /* The quad as a strip: top left, top right, bottom left, bottom right */
+    for(int i = 0; i < 4; i++) {
+        pvr_vertex_t *vert = &player->vert[i];
+        vert->x = (i & 1) ? right : left;
+        vert->y = (i & 2) ? bottom : top;
+        vert->z = 1.0f;
+        vert->u = (i & 1) ? u : 0.0f;
+        vert->v = (i & 2) ? v : 0.0f;
+        vert->argb = color;
+        vert->oargb = 0;
+        vert->flags = (i == 3) ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    }
 
     return 0;
 }
@@ -1340,9 +1294,7 @@ static int mpeg_queue_try_upload(mpeg_player_t *player) {
     PVR_SET(MPEG_PVR_TA_INIT, MPEG_PVR_TA_INIT_GO);
     (void)PVR_GET(MPEG_PVR_TA_INIT);
 
-    player->frame = &player->q_pend[0];
-    mpeg_upload_frame_start(player);
-    player->frame = NULL;
+    mpeg_upload_start(player, &player->q_pend[0]);
 
     player->q_time[slot] = player->q_pend[0].time;
     player->q_count++;
@@ -1412,6 +1364,7 @@ restart:
     player->q_npend = 0;
     player->q_hold_decode = false;
     player->q_playing = false;
+    player->frame = NULL;
     ended = false;
     newest = 0.0;
 
@@ -1430,14 +1383,9 @@ restart:
         mpeg_queue_try_upload(player);
 
         if(!ended && mpeg_queue_can_decode(player)) {
-            /* Behind with nothing queued: drop pictures as the plain loop does */
-            if(player->q_playing) {
-                double period = 1.0 / plm_get_framerate(player->decoder);
-                double late = mpeg_queue_now(player) - newest;
-                plm_set_video_skip_b_frames(player->decoder, late > period);
-                if(late > MPEG_SKIP_TO_INTRA_LATE)
-                    plm_set_video_skip_to_intra(player->decoder);
-            }
+            /* Behind with nothing queued: skip pictures to catch up */
+            if(player->q_playing)
+                mpeg_update_frame_dropping(player, mpeg_queue_now(player) - newest);
 
             mpeg_queue_fill_audio(player);
             player->in_video_decode = true;
@@ -1472,9 +1420,7 @@ restart:
                 continue;                          /* an upload is still on its way */
 
             mpeg_queue_fill_audio(player);
-            snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-            player->snd_started = true;
-            player->start_time = timer_ns_gettime64();
+            mpeg_clock_start(player);
             player->q_playing = true;
             continue;
         }
@@ -1497,13 +1443,12 @@ finish:
     mpeg_upload_frame_wait(player);
     if(video)
         plm_video_set_slice_callback(video, NULL, NULL);
-    PVR_SET(PVR_YUV_ADDR, (((uint32_t)player->texture) & 0xffffff));
+    PVR_SET(PVR_YUV_ADDR, (((uint32_t)player->q_tex[0]) & 0xffffff));
     player->q_playing = false;
     player->q_count = 0;
     player->q_npend = 0;
     player->frame = NULL;
-    sound_stream_reset(player);
-    player->start_time = 0;
+    mpeg_clock_stop(player);
 
     return result;
 }
