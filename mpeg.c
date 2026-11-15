@@ -51,6 +51,7 @@ struct mpeg_player_t {
     int pcm_ring_read;      /* byte offset of the oldest decoded byte */
     int pcm_ring_used;      /* bytes decoded and not yet given to the stream */
     bool pcm_ring_eof;      /* the audio has ended: stop decoding ahead until the next reset */
+    uint64_t pcm_ahead_ms;  /* when mpeg_audio_service() last decoded a frame ahead */
     int sample_rate;
     int snd_volume;
     bool snd_started;
@@ -126,6 +127,7 @@ static void *mpeg_reader_thread(void *param) {
         reader->seek_pending = false;
         mutex_unlock(&reader->lock);
 
+        /* Quit requested: exit the thread */
         if(quit)
             break;
 
@@ -677,7 +679,9 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
     uint64_t now = timer_ns_gettime64();
     double playback_time = (now - player->start_time) * 1e-9f;
 
-    mpeg_audio_service(player);
+    /* Poll audio and decode one audio frame ahead */
+    snd_stream_poll(player->snd_hnd);
+    pcm_ring_decode_ahead(player);
 
     plm_frame_t *next;
     if(player->step_next_decoded) {
@@ -1035,14 +1039,27 @@ static void pcm_ring_fill(mpeg_player_t *player, int bytes) {
 }
 
 /* Every pass of a play loop: give the stream what it asks for, then decode one audio frame
-   ahead. Returns 1 if a frame was decoded. */
+   ahead, at most one every MPEG_AUDIO_AHEAD_MS. Returns 1 if a frame was decoded.
+
+   Refilling the ring as fast as possible after each stream request reads a third of a second
+   of the file in a few milliseconds. A CD drive hands over about 64 KB at once and takes
+   50-100 ms for more, which made frames late; spread out, the reads never wait. An audio
+   frame lasts 24 ms or more, so one every 8 ms still fills the ring three times as fast as
+   it is played. */
+#define MPEG_AUDIO_AHEAD_MS 8
+
 static int mpeg_audio_service(mpeg_player_t *player) {
     if(!player->snd_started)
         return 0;
 
     snd_stream_poll(player->snd_hnd);
 
-    return player->in_video_decode ? 0 : pcm_ring_decode_ahead(player);
+    uint64_t now = timer_ms_gettime64();
+    if(player->in_video_decode || now - player->pcm_ahead_ms < MPEG_AUDIO_AHEAD_MS)
+        return 0;
+
+    player->pcm_ahead_ms = now;
+    return pcm_ring_decode_ahead(player);
 }
 
 static void *sound_callback(snd_stream_hnd_t hnd, int request_size, int *size_out) {
