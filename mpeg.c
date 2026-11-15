@@ -103,6 +103,8 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
 static int setup_audio(mpeg_player_t *player);
 static int pcm_ring_decode_one(mpeg_player_t *player);
 static int pcm_ring_decode_ahead(mpeg_player_t *player);
+static void pcm_ring_fill(mpeg_player_t *player, int bytes);
+static int mpeg_audio_service(mpeg_player_t *player);
 static void mpeg_upload_wait(mpeg_player_t *player, bool decode_audio);
 static mpeg_play_result_t mpeg_play_queued(mpeg_player_t *player, const mpeg_cancel_options_t *cancel_options);
 
@@ -328,10 +330,14 @@ static inline void sound_stream_reset(mpeg_player_t *player) {
     player->pcm_ring_eof = false;
 }
 
-/* Start the sound and the playback clock together: the audio starts playing when
-   snd_stream_start() returns, so the video clock starts there too */
+/* Start the sound and the playback clock together. snd_stream_start() takes two requests of
+   audio for the stream's buffer; the PCM ring is filled again after that and only then is the
+   stream set going, so no time goes to decoding audio while the first frames are due. */
 static void mpeg_clock_start(mpeg_player_t *player) {
+    snd_stream_queue_enable(player->snd_hnd);
     snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
+    pcm_ring_fill(player, PCM_RING_BYTES);
+    snd_stream_queue_go(player->snd_hnd);
     player->snd_started = true;
     player->start_time = timer_ns_gettime64();
 }
@@ -675,9 +681,7 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
             goto finish;
         }
 
-        /* Poll audio and decode one audio frame ahead */
-        snd_stream_poll(player->snd_hnd);
-        pcm_ring_decode_ahead(player);
+        mpeg_audio_service(player);
 
         if(playback_time + lead >= player->frame->time) {
             /* The buffer being shown, the next frame, and whether it is decoded yet */
@@ -692,6 +696,7 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
 
             /* Decode the next frame while the DMA runs */
             if(dma && player->decoder->video_decoder->frame_current.display != shown_buf) {
+                pcm_ring_fill(player, SOUND_BUFFER);
                 next = plm_decode_video(player->decoder);
                 decoded = true;
             }
@@ -714,8 +719,10 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
             lead = 0.75 * lead + 0.25 * (submit_time - playback_time);
 
             /* Decode the NEXT frame to have it ready, unless that was done during the upload */
-            if(!decoded)
+            if(!decoded) {
+                pcm_ring_fill(player, SOUND_BUFFER);
                 next = plm_decode_video(player->decoder);
+            }
 
             player->frame = next;
 
@@ -781,9 +788,7 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
     uint64_t now = timer_ns_gettime64();
     double playback_time = (now - player->start_time) * 1e-9f;
 
-    /* Poll audio and decode one audio frame ahead */
-    snd_stream_poll(player->snd_hnd);
-    pcm_ring_decode_ahead(player);
+    mpeg_audio_service(player);
 
     plm_frame_t *next;
     if(player->step_next_decoded) {
@@ -1121,12 +1126,34 @@ static int pcm_ring_decode_one(mpeg_player_t *player) {
     return 1;
 }
 
-/* Decode one audio frame ahead while the stream is playing, unless the audio has ended */
+/* Decode one audio frame ahead while the stream is playing, unless the audio has ended. For
+   time that would otherwise be spent waiting. */
 static int pcm_ring_decode_ahead(mpeg_player_t *player) {
     if(!player->snd_started || player->pcm_ring_eof)
         return 0;
 
     return pcm_ring_decode_one(player);
+}
+
+/* Decode audio until the ring holds `bytes`:
+   - PCM_RING_BYTES (all it can hold) before the clock starts, see mpeg_clock_start.
+   - SOUND_BUFFER (a whole stream request) before every picture: a picture can take longer than
+     the stream lasts without new data, and no audio can be decoded while one is being decoded
+     (video and audio share the demuxer, see in_video_decode). */
+static void pcm_ring_fill(mpeg_player_t *player, int bytes) {
+    while(!player->pcm_ring_eof && player->pcm_ring_used < bytes && pcm_ring_decode_one(player))
+        ;
+}
+
+/* Every pass of a play loop: give the stream what it asks for, then decode one audio frame
+   ahead. Returns 1 if a frame was decoded. */
+static int mpeg_audio_service(mpeg_player_t *player) {
+    if(!player->snd_started)
+        return 0;
+
+    snd_stream_poll(player->snd_hnd);
+
+    return player->in_video_decode ? 0 : pcm_ring_decode_ahead(player);
 }
 
 static void *sound_callback(snd_stream_hnd_t hnd, int request_size, int *size_out) {
@@ -1326,17 +1353,9 @@ static void mpeg_queue_slice_cb(plm_video_t *video, void *user) {
     if(!player->q_playing)
         return;
 
-    snd_stream_poll(player->snd_hnd);
+    mpeg_audio_service(player);
     mpeg_queue_present(player);
     mpeg_queue_try_upload(player);
-}
-
-/* Decode audio until the ring holds a whole stream request. The sound stream is polled during a
-   video decode as well, where no audio can be decoded (see in_video_decode), so the data for the
-   next request has to be there before a picture is started. */
-static void mpeg_queue_fill_audio(mpeg_player_t *player) {
-    while(!player->pcm_ring_eof && player->pcm_ring_used < SOUND_BUFFER && pcm_ring_decode_one(player))
-        ;
 }
 
 static mpeg_play_result_t mpeg_play_queued(mpeg_player_t *player, const mpeg_cancel_options_t *cancel_options) {
@@ -1366,15 +1385,13 @@ restart:
             goto finish;
         }
 
-        if(player->q_playing) {
-            snd_stream_poll(player->snd_hnd);
-            mpeg_queue_present(player);
-        }
+        mpeg_audio_service(player);
+        mpeg_queue_present(player);
 
         mpeg_queue_try_upload(player);
 
         if(!ended && mpeg_queue_can_decode(player)) {
-            mpeg_queue_fill_audio(player);
+            pcm_ring_fill(player, SOUND_BUFFER);
             player->in_video_decode = true;
             decoded = plm_decode_video(player->decoder);
             player->in_video_decode = false;
@@ -1405,7 +1422,6 @@ restart:
             if(player->q_count < player->q_depth && player->q_npend > 0)
                 continue;                          /* an upload is still on its way */
 
-            mpeg_queue_fill_audio(player);
             mpeg_clock_start(player);
             player->q_playing = true;
             continue;
@@ -1420,9 +1436,8 @@ restart:
             goto restart;
         }
 
-        /* Waiting for a frame's time, a vblank or a texture: use the time for audio */
-        if(!pcm_ring_decode_ahead(player))
-            thd_pass();
+        /* Waiting for a frame's time, a vblank or a texture */
+        thd_pass();
     }
 
 finish:
