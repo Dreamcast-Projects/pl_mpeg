@@ -193,24 +193,12 @@ mpeg_player_t *mpeg_player_create_memory(unsigned char *memory, const size_t len
  * Playback options for MPEG player.
  */
 typedef struct mpeg_player_options_t {
-    pvr_list_type_t     list_type;    /**< PVR polygon list type */
-    pvr_filter_mode_t   filter_mode;  /**< Texture filter mode */
-    uint8_t             volume;       /**< Volume (0–255) */
-    bool                loop;         /**< Enable looping */
-    uint8_t             frame_queue;  /**< Frames mpeg_play()/mpeg_play_ex() keep decoded ahead,
-                                           each in its own texture (0 = off, at most 6). Fewer
-                                           are used if video memory runs short. */
-    bool                stride_texture; /**< Use a texture as wide as the video instead of the next
-                                           power of two, for widths that are a multiple of 32
-                                           and not a power of two (640, say). Less data per
-                                           frame upload and less video memory. It sets the
-                                           PVR's one global texture stride (pvr_txr_set_stride),
-                                           so no other stride texture of a different width can
-                                           be drawn while the player is in use. */
-    uint32_t            read_ahead;   /**< Bytes of the file a separate thread keeps read ahead of
-                                           the decoder (0 = off; rounded to 32 KB steps, at least
-                                           64 KB). A slow disc read then no longer stops playback.
-                                           Only for players created from a file name. */
+    pvr_list_type_t     list_type;      /**< PVR polygon list type */
+    pvr_filter_mode_t   filter_mode;    /**< Texture filter mode */
+    uint8_t             volume;         /**< Volume (0–255) */
+    bool                loop;           /**< Enable looping */
+    uint8_t             frame_queue;    /**< Frames decoded ahead (0 = off, max 6) */
+    uint32_t            read_ahead;     /**< Bytes read ahead by a thread (0 = off, file only) */
 } mpeg_player_options_t;
 
 /**
@@ -223,7 +211,6 @@ typedef struct mpeg_player_options_t {
  * - `volume`      = `255`
  * - `loop`        = `false`
  * - `frame_queue` = `0`
- * - `stride_texture` = `false`
  * - `read_ahead`  = `0`
  *
  * Example:
@@ -233,7 +220,7 @@ typedef struct mpeg_player_options_t {
  * ```
  */
 #define MPEG_PLAYER_OPTIONS_INITIALIZER \
-    { PVR_LIST_OP_POLY, PVR_FILTER_BILINEAR, 255, false, 0, false, 0 }
+    { PVR_LIST_OP_POLY, PVR_FILTER_BILINEAR, 255, false, 0, 0 }
 
 /** \brief   Create an MPEG player instance with custom options.
     \ingroup mpeg_playback
@@ -519,6 +506,10 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player);
 
     The frame must have already been decoded using `mpeg_decode_step()` or
     through the playback loop.
+
+    For a frame mpeg_decode_step() has just returned, this also decodes the following
+    frame while the upload runs, so the call takes about as long as decoding one frame
+    and the next mpeg_decode_step() returns that frame without decoding.
 
     \param  player      The MPEG player instance. Must be initialized and must
                         have a valid frame decoded.

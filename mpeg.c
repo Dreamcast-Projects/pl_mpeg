@@ -6,10 +6,19 @@
 /* Most frames the queue can hold (mpeg_player_options_t.frame_queue is limited to this) */
 #define MPEG_QUEUE_MAX 6
 
-/* Read-ahead (mpeg_player_options_t.read_ahead): a thread reads the file into a ring, and the
-   decoder's stream buffer is filled from the ring. KOS disc reads sleep until the drive has
-   delivered, so the play loop keeps running during a read, also a slow one. */
+/* Read-ahead (mpeg_player_options_t.read_ahead): a separate thread reads the file into a ring
+   buffer, and the decoder reads from that buffer. A slow disc read then only blocks the
+   thread, not playback. */
 #define MPEG_RA_CHUNK (32 * 1024)
+
+/* One 16x16 macroblock in the YUV converter's 4:2:0 format: 256 Y + 64 U + 64 V bytes */
+#define MPEG_MB_BYTES 384
+
+/* A store queue sends 32 bytes at a time */
+#define MPEG_SQ_BYTES 32
+
+/* A black YUV422 texel: Y = 0 with the chroma sample at 128 (an all-zero texel is green) */
+#define MPEG_YUV422_BLACK 0x0080
 
 typedef struct mpeg_reader {
     MPEG_FILE_TYPE fh;
@@ -33,8 +42,9 @@ struct mpeg_player_t {
     pvr_list_type_t list_type;
     size_t texture_width;
     size_t texture_height;
-    size_t row_width;       /* texels per texture row in memory: texture_width, or the video's
-                               width with a stride texture */
+    size_t row_width;       /* texels per row in memory (video width if stride texture) */
+    bool stride_set;        /* the player changed the PVR's texture stride ... */
+    size_t stride_before;   /* ... from this (0: none was set) */
 
     uint8_t *snd_buf;
     uint8_t *pcm_ring;      /* decoded audio not yet given to the stream (see PCM_RING_BYTES) */
@@ -54,8 +64,7 @@ struct mpeg_player_t {
     bool loop;
     bool dma_busy;
 
-    /* Frame queue (mpeg_player_options_t.frame_queue; see mpeg_play_queued). Each queued frame is
-       already converted into a texture of its own; q_tex[0] is `texture`. */
+    /* Frame queue (see mpeg_play_queued): each queued frame has its own texture; q_tex[0] is `texture`. */
     int q_depth;                              /* frames kept decoded ahead; 0: the plain play loop */
     int q_slots;                              /* textures in the ring: q_depth + 1 */
     int q_head;                               /* slot of the next frame to show */
@@ -69,19 +78,25 @@ struct mpeg_player_t {
     bool q_hold_decode;                       /* the DMA in flight must finish before the next decode */
     bool q_playing;                           /* the clock and the sound are running */
     bool in_video_decode;                     /* the sound callback must not decode audio now */
+
+    /* Manual playback (mpeg_decode_step): mpeg_upload_frame() decodes the following frame while
+       its DMA runs, as mpeg_play_ex() does, and mpeg_decode_step() hands it out when it is due. */
+    bool step_pending;        /* mpeg_decode_step() returned a frame that is not uploaded yet */
+    bool step_next_decoded;   /* step_next is the frame after `frame` (NULL: the video has ended) */
+    plm_frame_t *step_next;
+    double step_time;         /* time of the frame mpeg_decode_step() returned last */
+    double step_upload;       /* seconds mpeg_upload_frame() takes, next frame's decode included (average) */
+    bool step_waits;          /* the PVR was busy when the frame was returned: the caller's
+                                 pvr_wait_ready() waits for the vblank before the upload */
+    uint64_t step_vblank;     /* when a vblank happened (timer_ns_gettime64), or 0 if not known */
+    int step_vblank_count;    /* ... and pvr_get_vbl_count() at that time */
 };
 
 /* Size of the sound buffer for both the SH4 side and the AICA side */
 #define SOUND_BUFFER (64 * 1024)
 #define AUDIO_CHANNELS 2
 
-/* Decoded audio kept ahead of the stream. The stream asks for half its buffer at a time (16384
-   samples, 0.37 s at 44.1 kHz); decoding that much MP2 inside snd_stream_poll blocked the play loop
-   for 27-31 ms, enough to make the next picture late in heavy passages. The player now decodes MP2
-   frames into this ring while it would otherwise wait: one per play-loop pass (mostly the passes
-   that wait for the next frame's time) and as many as fit while the frame upload DMA runs. The
-   stream callback then only hands over data, decoding whatever is missing. Two requests long, so in
-   steady state each request starts at offset 0 or SOUND_BUFFER and is passed to KOS in place. */
+/* Decoded audio kept ahead of the sound stream to prevent stalls */
 #define PCM_RING_BYTES (2 * SOUND_BUFFER)
 #define PCM_FRAME_BYTES (PLM_AUDIO_SAMPLES_PER_FRAME * AUDIO_CHANNELS * (int)sizeof(short))
 
@@ -92,26 +107,31 @@ static int pcm_ring_decode_ahead(mpeg_player_t *player);
 static void mpeg_upload_frame_wait_decoding(mpeg_player_t *player);
 static mpeg_play_result_t mpeg_play_queued(mpeg_player_t *player, const mpeg_cancel_options_t *cancel_options);
 
+/* Background thread for reading the MPEG file so we don't block the main thread */
 static void *mpeg_reader_thread(void *param) {
-    mpeg_reader_t *r = (mpeg_reader_t *)param;
+    mpeg_reader_t *reader = (mpeg_reader_t *)param;
 
     while(true) {
-        mutex_lock(&r->lock);
-        bool quit = r->quit;
-        bool seek = r->seek_pending;
-        size_t wpos = r->wpos;
-        size_t seek_pos = r->seek_pos;
-        size_t want = r->cap - wpos < MPEG_RA_CHUNK ? r->cap - wpos : MPEG_RA_CHUNK;
-        bool wait = r->eof || r->cap - r->fill < want;
-        unsigned gen = r->gen;
-        r->seek_pending = false;
-        mutex_unlock(&r->lock);
+        /* Copy the shared state, so the file read below runs without the lock */
+        mutex_lock(&reader->lock);
+        bool quit = reader->quit;
+        bool seek = reader->seek_pending;
+        size_t wpos = reader->wpos;
+        size_t seek_pos = reader->seek_pos;
+        /* One chunk, cut short at the end of the ring so a read never wraps */
+        size_t want = reader->cap - wpos < MPEG_RA_CHUNK ? reader->cap - wpos : MPEG_RA_CHUNK;
+        /* Nothing to do at end of file, or until the decoder frees enough room */
+        bool wait = reader->eof || reader->cap - reader->fill < want;
+        unsigned gen = reader->gen;
+        reader->seek_pending = false;
+        mutex_unlock(&reader->lock);
 
         if(quit)
             break;
 
+        /* A rewind already emptied the ring; move the file position to match */
         if(seek) {
-            MPEG_FILE_SEEK(r->fh, seek_pos, SEEK_SET);
+            MPEG_FILE_SEEK(reader->fh, seek_pos, SEEK_SET);
             continue;
         }
 
@@ -120,59 +140,64 @@ static void *mpeg_reader_thread(void *param) {
             continue;
         }
 
-        int n = MPEG_FILE_READ(r->fh, r->data + wpos, want);
+        int n = MPEG_FILE_READ(reader->fh, reader->data + wpos, want);
 
-        mutex_lock(&r->lock);
-        if(gen == r->gen) {
+        /* Keep the data only if no rewind happened during the read */
+        mutex_lock(&reader->lock);
+        if(gen == reader->gen) {
             if(n <= 0) {
-                r->eof = true;
+                reader->eof = true;
             }
             else {
-                r->wpos = (wpos + (size_t)n) % r->cap;
-                r->fill += (size_t)n;
+                reader->wpos = (wpos + (size_t)n) % reader->cap;
+                reader->fill += (size_t)n;
             }
         }
-        mutex_unlock(&r->lock);
+        mutex_unlock(&reader->lock);
     }
 
     return NULL;
 }
 
-/* The decoder's stream buffer wants more data. Like a file read, this fills all the room there is
-   and only stops short at the end of the file: pl_mpeg takes a buffer that is still short after
-   one call for "nothing more for now" and goes on with what it has, a picture or an audio frame
-   with its end missing. */
+/* Called when the decoder needs more data. Fills the decoder's buffer completely, waiting for
+   the reader thread if it has to. It must not return early (except at end of file): pl_mpeg
+   would then decode a picture or audio frame with its end cut off. */
 static void mpeg_reader_load(plm_buffer_t *buf, void *user) {
-    mpeg_reader_t *r = (mpeg_reader_t *)user;
+    mpeg_reader_t *reader = (mpeg_reader_t *)user;
 
+    /* Drop bytes the decoder already used, to make room */
     if(buf->discard_read_bytes)
         plm_buffer_discard_read_bytes(buf);
 
     size_t space = buf->capacity - buf->length;
 
     while(space) {
-        mutex_lock(&r->lock);
-        size_t fill = r->fill;
-        size_t rpos = r->rpos;
-        bool ended = r->eof && !r->seek_pending;
-        mutex_unlock(&r->lock);
+        /* Copy the ring's state under the lock */
+        mutex_lock(&reader->lock);
+        size_t fill = reader->fill;
+        size_t rpos = reader->rpos;
+        bool ended = reader->eof && !reader->seek_pending;
+        mutex_unlock(&reader->lock);
 
         if(fill) {
+            /* Copy what fits, stopping at the end of the ring (the rest comes next pass) */
             size_t n = fill < space ? fill : space;
-            if(n > r->cap - rpos)
-                n = r->cap - rpos;
+            if(n > reader->cap - rpos)
+                n = reader->cap - rpos;
 
-            plm_buffer_write(buf, r->data + rpos, n);
+            plm_buffer_write(buf, reader->data + rpos, n);
             space -= n;
 
-            mutex_lock(&r->lock);
-            r->rpos = (rpos + n) % r->cap;
-            r->fill -= n;
-            r->delivered += n;
-            mutex_unlock(&r->lock);
+            /* Mark those bytes as used, so the reader thread can refill them */
+            mutex_lock(&reader->lock);
+            reader->rpos = (rpos + n) % reader->cap;
+            reader->fill -= n;
+            reader->delivered += n;
+            mutex_unlock(&reader->lock);
             continue;
         }
 
+        /* Ring empty and the file is done: tell the decoder there is no more */
         if(ended) {
             plm_buffer_signal_end(buf);
             return;
@@ -184,84 +209,95 @@ static void mpeg_reader_load(plm_buffer_t *buf, void *user) {
 
 /* Continue reading at another file offset (the decoder's stream buffer is emptied by the caller) */
 static void mpeg_reader_seek(plm_buffer_t *buf, size_t offset, void *user) {
-    mpeg_reader_t *r = (mpeg_reader_t *)user;
+    mpeg_reader_t *reader = (mpeg_reader_t *)user;
     (void)buf;
 
-    mutex_lock(&r->lock);
-    r->gen++;
-    r->rpos = r->wpos = r->fill = 0;
-    r->eof = false;
-    r->seek_pending = true;
-    r->seek_pos = offset;
-    r->delivered = offset;
-    mutex_unlock(&r->lock);
+    mutex_lock(&reader->lock);
+    reader->gen++;                                    /* throw away any read already in progress */
+    reader->rpos = reader->wpos = reader->fill = 0;   /* empty the ring */
+    reader->eof = false;
+    reader->seek_pending = true;                      /* the reader thread seeks the file to seek_pos */
+    reader->seek_pos = offset;
+    reader->delivered = offset;
+    mutex_unlock(&reader->lock);
 }
 
 static size_t mpeg_reader_tell(plm_buffer_t *buf, void *user) {
-    mpeg_reader_t *r = (mpeg_reader_t *)user;
+    mpeg_reader_t *reader = (mpeg_reader_t *)user;
     (void)buf;
-    return r->delivered;
+
+    return reader->delivered;
 }
 
-static void mpeg_reader_destroy(mpeg_reader_t *r) {
-    if(!r)
+static void mpeg_reader_destroy(mpeg_reader_t *reader) {
+    if(!reader)
         return;
 
-    if(r->thread) {
-        mutex_lock(&r->lock);
-        r->quit = true;
-        mutex_unlock(&r->lock);
-        thd_join(r->thread, NULL);
+    /* Ask the reader thread to stop and wait until it has */
+    if(reader->thread) {
+        mutex_lock(&reader->lock);
+        reader->quit = true;
+        mutex_unlock(&reader->lock);
+        thd_join(reader->thread, NULL);
     }
 
-    mutex_destroy(&r->lock);
-    if(r->fh != MPEG_FILE_INVALID_HANDLE)
-        MPEG_FILE_CLOSE(r->fh);
-    if(r->data)
-        MPEG_FREE(r->data);
-    MPEG_FREE(r);
+    /* Free what was set up; any step may be missing after a failed open */
+    mutex_destroy(&reader->lock);
+    if(reader->fh != MPEG_FILE_INVALID_HANDLE)
+        MPEG_FILE_CLOSE(reader->fh);
+    if(reader->data)
+        MPEG_FREE(reader->data);
+
+    MPEG_FREE(reader);
 }
 
 /* A decoder that reads `filename` through a read-ahead thread; NULL (and *out NULL) on failure */
 static plm_t *mpeg_reader_open(const char *filename, uint32_t bytes, mpeg_reader_t **out) {
     *out = NULL;
 
-    mpeg_reader_t *r = (mpeg_reader_t *)MPEG_MALLOC(sizeof(mpeg_reader_t));
-    if(!r)
+    mpeg_reader_t *reader = (mpeg_reader_t *)MPEG_MALLOC(sizeof(mpeg_reader_t));
+    if(!reader)
         return NULL;
-    MPEG_MEMZERO(r, sizeof(mpeg_reader_t));
-    mutex_init(&r->lock, MUTEX_TYPE_NORMAL);
 
-    r->cap = (bytes + MPEG_RA_CHUNK - 1) / MPEG_RA_CHUNK * MPEG_RA_CHUNK;
-    if(r->cap < 2 * MPEG_RA_CHUNK)
-        r->cap = 2 * MPEG_RA_CHUNK;
+    MPEG_MEMZERO(reader, sizeof(mpeg_reader_t));
+    mutex_init(&reader->lock, MUTEX_TYPE_NORMAL);
 
-    r->fh = MPEG_FILE_OPEN(filename);
-    r->data = r->fh != MPEG_FILE_INVALID_HANDLE ? (uint8_t *)MPEG_MEMALIGN(32, r->cap) : NULL;
-    plm_buffer_t *buf = r->data ? plm_buffer_create_with_capacity(PLM_BUFFER_DEFAULT_SIZE) : NULL;
+    /* Ring size: rounded up to whole chunks, at least two */
+    reader->cap = (bytes + MPEG_RA_CHUNK - 1) / MPEG_RA_CHUNK * MPEG_RA_CHUNK;
+    if(reader->cap < 2 * MPEG_RA_CHUNK)
+        reader->cap = 2 * MPEG_RA_CHUNK;
+
+    /* Open the file, then the ring, then the decoder's stream buffer; each needs the one before */
+    reader->fh = MPEG_FILE_OPEN(filename);
+    reader->data = reader->fh != MPEG_FILE_INVALID_HANDLE ? (uint8_t *)MPEG_MEMALIGN(32, reader->cap) : NULL;
+    plm_buffer_t *buf = reader->data ? plm_buffer_create_with_capacity(PLM_BUFFER_DEFAULT_SIZE) : NULL;
     if(!buf) {
-        mpeg_reader_destroy(r);
+        mpeg_reader_destroy(reader);
         return NULL;
     }
+
+    /* Make the stream buffer get its data from the ring instead of the file */
     buf->discard_read_bytes = TRUE;
-    plm_buffer_set_load_callback(buf, mpeg_reader_load, r);
+    plm_buffer_set_load_callback(buf, mpeg_reader_load, reader);
     buf->seek_callback = mpeg_reader_seek;
     buf->tell_callback = mpeg_reader_tell;
 
-    r->thread = thd_create(false, mpeg_reader_thread, r);
-    if(!r->thread) {
+    /* Start filling the ring */
+    reader->thread = thd_create(false, mpeg_reader_thread, reader);
+    if(!reader->thread) {
         plm_buffer_destroy(buf);
-        mpeg_reader_destroy(r);
+        mpeg_reader_destroy(reader);
         return NULL;
     }
 
+    /* The decoder takes ownership of the stream buffer */
     plm_t *plm = plm_create_with_buffer(buf, TRUE);
     if(!plm) {
-        mpeg_reader_destroy(r);
+        mpeg_reader_destroy(reader);
         return NULL;
     }
 
-    *out = r;
+    *out = reader;
     return plm;
 }
 
@@ -297,17 +333,17 @@ static inline void sound_stream_reset(mpeg_player_t *player) {
 #ifndef MPEG_SKIP_TO_INTRA_LATE
 #define MPEG_SKIP_TO_INTRA_LATE 0.15   /* seconds behind before jumping to the next I-picture */
 #endif
-/* Drop B-pictures while the video is behind: if the frame just shown was due more than one frame
-   period ago, the next B-pictures are skipped (the clock still advances) until it is on time again.
-   Without this a stream that decodes slower than real time in heavy scenes drifts behind the audio
-   (measured: up to 1 s at 640x480, 2 Mbit/s). */
+
+/* Skip pictures when the video falls behind the audio, so it catches back up */
 static void mpeg_update_frame_dropping(mpeg_player_t *player, double playback_time) {
     double period = 1.0 / plm_get_framerate(player->decoder);
     double late = playback_time - player->frame->time;
+
+    /* More than a frame behind: skip B-pictures (if the video has any) */
     plm_set_video_skip_b_frames(player->decoder, late > period);
-    /* Far behind (a stream without B-pictures cannot catch up otherwise): jump to the next
-       I-picture; the picture holds until then, the audio stays in time. */
-    if (late > MPEG_SKIP_TO_INTRA_LATE)
+
+    /* Far behind: jump to the next I-picture; the audio keeps playing */
+    if(late > MPEG_SKIP_TO_INTRA_LATE)
         plm_set_video_skip_to_intra(player->decoder);
 }
 
@@ -375,9 +411,9 @@ static bool mpeg_player_init(mpeg_player_t *player, const mpeg_player_options_t 
         return false;
     }
 
-    /* A Sofdec file's first system header names the audio stream only: look at the packets */
+    /* SFD files list video in a second system header, which pl_mpeg skips: probe for it */
     if(plm_get_num_video_streams(player->decoder) == 0)
-        plm_probe(player->decoder, 512 * 1024);
+        plm_probe(player->decoder, 64 * 1024);
 
     player->list_type = opts->list_type;
     if(setup_graphics(player, opts) < 0) {
@@ -418,6 +454,7 @@ mpeg_player_t *mpeg_player_create_ex(const char *filename, const mpeg_player_opt
         player->decoder = mpeg_reader_open(filename, opts->read_ahead, &player->reader);
     else
         player->decoder = plm_create_with_filename(filename);
+
     if(!player->decoder) {
         fprintf(stderr, "Out of memory for player->decoder\n");
         mpeg_player_destroy(player);
@@ -519,23 +556,33 @@ void mpeg_player_get_dimensions(mpeg_player_t *player, int *width, int *height) 
 }
 
 void mpeg_player_reset(mpeg_player_t *player) {
-    if(player) mpeg_upload_frame_wait(player);
     if(!player)
         return;
+
+    /* Wait for any frame DMA in flight */
+    mpeg_upload_frame_wait(player);
 
     sound_stream_reset(player);
     player->start_time = 0;
     player->frame = NULL;
+    player->step_pending = false;
+    player->step_next_decoded = false;
+    player->step_next = NULL;
+    player->step_upload = 0.0;
+    player->step_vblank = 0;
 
     if(player->decoder)
         plm_rewind(player->decoder);
 }
 
 void mpeg_player_destroy(mpeg_player_t *player) {
-    if(player) mpeg_upload_frame_wait(player);
     if(!player)
         return;
 
+    /* Wait for any frame DMA in flight before freeing the textures and buffers it uses */
+    mpeg_upload_frame_wait(player);
+
+    /* Free the queue texture slots */
     for(int i = 1; i < player->q_slots; i++) {
         if(player->q_tex[i])
             MPEG_PVR_FREE(player->q_tex[i]);
@@ -546,6 +593,10 @@ void mpeg_player_destroy(mpeg_player_t *player) {
         MPEG_PVR_FREE(player->texture);
         player->texture = NULL;
     }
+
+    /* Put the PVR's texture stride back as it was */
+    if(player->stride_set && player->stride_before)
+        pvr_txr_set_stride(player->stride_before);
 
     if(player->snd_hnd != SND_STREAM_INVALID) {
         snd_stream_destroy(player->snd_hnd);
@@ -579,6 +630,7 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
     if(!player || !player->decoder)
         return MPEG_PLAY_ERROR;
 
+    /* With a frame queue asked for (options.frame_queue), a separate loop plays */
     if(player->q_depth > 0)
         return mpeg_play_queued(player, cancel_options);
 
@@ -591,17 +643,16 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
         sound_stream_reset(player);
         return MPEG_PLAY_ERROR;
     }
+
     snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
     player->snd_started = true;
     player->start_time = timer_ns_gettime64();
 
-    /* Time from deciding to show a frame to its scene being submitted (running average). With the
-       next decode overlapping the upload this is about one decode, so frames are started that much
-       early to appear on time. */
+    /* Average time to show a frame; frames start this much early so they appear on time */
     double lead = 0.0;
 
     while(true) {
-        /* Get elapsed playback time */
+        /* Get elapsed playback time in seconds */
         double playback_time = (timer_ns_gettime64() - player->start_time) * 1e-9f;
 
         /* Check cancel matching */
@@ -611,30 +662,28 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
             goto finish;
         }
 
-        /* Poll audio regardless, and decode one MP2 frame ahead (see PCM_RING_BYTES) */
+        /* Poll audio and decode one audio frame ahead */
         snd_stream_poll(player->snd_hnd);
         pcm_ring_decode_ahead(player);
 
         if(playback_time + lead >= player->frame->time) {
+            /* The buffer being shown, the next frame, and whether it is decoded yet */
             const uint32_t *shown_buf = player->frame->display;
-            double shown_time = player->frame->time;
             plm_frame_t *next = NULL;
             bool decoded = false;
 
-            /* Render the current frame. The upload runs as DMA. */
+            /* Render the current frame. Upload is started as a DMA. */
             pvr_wait_ready();
             pvr_scene_begin();
             int dma = mpeg_upload_frame_start(player);
 
-            /* An I- or P-picture is decoded into another buffer than the one being sent, so the
-               next frame can be decoded during the transfer (B-pictures reuse it: wait first). */
-            if(dma && player->decoder->video_decoder &&
-               player->decoder->video_decoder->frame_current.display != shown_buf) {
-                mpeg_update_frame_dropping(player, playback_time + lead);
+            /* Decode the next frame while the DMA runs */
+            if(dma && player->decoder->video_decoder->frame_current.display != shown_buf) {
                 next = plm_decode_video(player->decoder);
                 decoded = true;
             }
-            snd_stream_poll(player->snd_hnd);
+
+            /* While the DMA is not finished, decode some audio frames */
             mpeg_upload_frame_wait_decoding(player);
 
             pvr_list_begin(player->list_type);
@@ -644,16 +693,20 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
             pvr_list_finish();
             pvr_scene_finish();
 
+            /* Update the lead with how long this frame took to reach the screen */
             double submit_time = (timer_ns_gettime64() - player->start_time) * 1e-9f;
-            lead = 0.75 * lead + 0.25 * (submit_time - playback_time);
-            (void)shown_time;
 
-            /* Otherwise decode the NEXT frame now, dropping pictures if we are behind */
-            if(!decoded) {
-                mpeg_update_frame_dropping(player, playback_time + lead);
+            /* Standard exponential moving average, also called exponential smoothing */
+            /* Running average: 75% the old lead, 25% this frame's time, so one slow frame barely moves it */
+            lead = 0.75 * lead + 0.25 * (submit_time - playback_time);
+
+            /* Decode the NEXT frame to have it ready, unless that was done during the upload */
+            if(!decoded)
                 next = plm_decode_video(player->decoder);
-            }
+
             player->frame = next;
+
+            /* Ran out of frames */
             if(!player->frame) {
                 /* Are we looping? */
                 if(!player->loop) {
@@ -661,18 +714,17 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
                     goto finish;
                 }
 
-                /* We are looping. Reset and restart (first frame, sound, clock) */
+                /* We are looping. Reset and restart */
                 mpeg_player_reset(player);
                 player->frame = plm_decode_video(player->decoder);
                 if(!player->frame) {
                     result = MPEG_PLAY_ERROR;
                     goto finish;
                 }
+
                 snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
                 player->snd_started = true;
-
                 player->start_time = timer_ns_gettime64();
-                lead = 0.0;
             }
         }
     }
@@ -693,6 +745,16 @@ mpeg_play_result_t mpeg_play(mpeg_player_t *player, uint32_t cancel_buttons) {
     return mpeg_play_ex(player, &opts);
 }
 
+/* mpeg_decode_step() hands out `frame`: note its time, and whether the caller will have to
+   wait for the vblank before uploading it */
+static mpeg_decode_result_t mpeg_step_frame(mpeg_player_t *player) {
+    player->step_time = player->frame->time;
+    player->step_waits = pvr_check_ready() != 0;
+    player->step_pending = true;
+
+    return MPEG_DECODE_FRAME;
+}
+
 mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
     if(!player || !player->decoder)
         return MPEG_DECODE_ERROR;
@@ -700,6 +762,7 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
     if(player->start_time == 0) {
         /* Prime the first frame, then start the sound and the clock together */
         sound_stream_reset(player);
+        player->step_next_decoded = false;
         player->frame = plm_decode_video(player->decoder);
         if(!player->frame)
             return MPEG_DECODE_EOF;
@@ -710,58 +773,91 @@ mpeg_decode_result_t mpeg_decode_step(mpeg_player_t *player) {
 
         /* Poll first thing as well since we have a video frame ready */
         snd_stream_poll(player->snd_hnd);
-        return MPEG_DECODE_FRAME;
+        return mpeg_step_frame(player);
     }
 
     /* Get elapsed playback time */
-    double playback_time = (timer_ns_gettime64() - player->start_time) * 1e-9f;
+    uint64_t now = timer_ns_gettime64();
+    double playback_time = (now - player->start_time) * 1e-9f;
 
-    /* Poll audio regardless */
+    /* Poll audio and decode one audio frame ahead */
     snd_stream_poll(player->snd_hnd);
+    pcm_ring_decode_ahead(player);
 
-    /* Check if it's time to decode the next frame */
-    if(playback_time >= player->frame->time) {
-        mpeg_upload_frame_wait_decoding(player);   /* the next frame may reuse the buffer being sent */
+    plm_frame_t *next;
+    if(player->step_next_decoded) {
+        /* mpeg_upload_frame() decoded the next frame already: hand it out when it is due.
+           The caller is expected to call pvr_wait_ready() and mpeg_upload_frame() next, so
+           handed out now the frame's scene is submitted at `submit`: after the next vblank if
+           the PVR is still busy with the last scene, plus the time the upload takes. Returned
+           idle, the caller submits a scene without a new frame and asks again, and the upload
+           can then start one vblank later at the earliest (`later`). Hand the frame out if
+           `submit` is nearer to its time than `later`. */
+        next = player->step_next;
+        if(next) {
+            double field = (vid_mode->flags & VID_PAL) ? 1.0 / 50.0 : 1001.0 / 60000.0;
+            /* Seconds until the next vblank (half a field if no vblank has been seen yet) */
+            double to_vblank = 0.5 * field;
+            if(player->step_vblank) {
+                int fields = pvr_get_vbl_count() - player->step_vblank_count + 1;
+                to_vblank = fields * field - (now - player->step_vblank) * 1e-9;
+                while(to_vblank <= 0.0)
+                    to_vblank += field;
+            }
+            bool busy = pvr_check_ready() != 0;
+            double submit = playback_time + player->step_upload + (busy ? to_vblank : 0.0);
+            double later = submit + (busy ? field : to_vblank);
+            if(0.5 * (submit + later) < next->time)
+                return MPEG_DECODE_IDLE;
+        }
+        player->step_next_decoded = false;
+    }
+    else {
+        /* Not decoded yet (a B-picture, an upload without DMA, or the caller does not use
+           mpeg_upload_frame()): decode it once the shown frame's time has come */
+        if(playback_time < player->step_time)
+            return MPEG_DECODE_IDLE;
+
+        /* Wait for the upload DMA, since the next frame may reuse the buffer
+           it reads, then skip pictures if the video has fallen behind */
+        mpeg_upload_frame_wait_decoding(player);
         mpeg_update_frame_dropping(player, playback_time);
-        player->frame = plm_decode_video(player->decoder);
-        if(player->frame)
-            return MPEG_DECODE_FRAME;
-
-        /* Are we looping? */
-        if(!player->loop) {
-            sound_stream_reset(player);
-            player->start_time = 0;
-            return MPEG_DECODE_EOF;
-        }
-
-        /* We are Looping. Reset and restart (first frame, sound, clock) */
-        mpeg_player_reset(player);
-        player->frame = plm_decode_video(player->decoder);
-        if(!player->frame) {
-            sound_stream_reset(player);
-            return MPEG_DECODE_EOF;
-        }
-        snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
-        player->snd_started = true;
-
-        player->start_time = timer_ns_gettime64();
-        return MPEG_DECODE_FRAME;
+        next = plm_decode_video(player->decoder);
     }
 
-    return MPEG_DECODE_IDLE;
+    player->frame = next;
+    if(player->frame)
+        return mpeg_step_frame(player);
+
+    /* Are we looping? */
+    if(!player->loop) {
+        sound_stream_reset(player);
+        player->start_time = 0;
+        return MPEG_DECODE_EOF;
+    }
+
+    /* We are Looping. Reset and restart (first frame, sound, clock) */
+    mpeg_player_reset(player);
+    player->frame = plm_decode_video(player->decoder);
+    if(!player->frame) {
+        sound_stream_reset(player);
+        return MPEG_DECODE_EOF;
+    }
+
+    snd_stream_start(player->snd_hnd, player->sample_rate, AUDIO_CHANNELS - 1);
+    player->snd_started = true;
+    player->start_time = timer_ns_gettime64();
+
+    return mpeg_step_frame(player);
 }
 
 int mpeg_upload_frame_start(mpeg_player_t *player) {
     if(!player || !player->frame)
         return 0;
 
-    /* HACK: Fix Flycast */
-    PVR_SET(PVR_YUV_CFG, (((player->texture_height >> 4) - 1) << 8) |
-                      ((player->row_width >> 4) - 1));
-
     /* Video size in macroblocks (16x16) */
-    const int video_blocks_w = player->frame->y.width  >> 4;
-    const int video_blocks_h = player->frame->y.height >> 4;
+    const uint32_t video_blocks_w = player->frame->y.width  >> 4;
+    const uint32_t video_blocks_h = player->frame->y.height >> 4;
 
     /*
      * PVR YUV converter stride (in macroblocks).
@@ -771,70 +867,110 @@ int mpeg_upload_frame_start(mpeg_player_t *player) {
      *   player->texture_width = 512 px
      *   → stride = 512 / 16 = 32 macroblocks
      */
-    const int pvr_blocks_per_row = player->row_width >> 4;
-    const int stride = (int)player->frame->display_stride_mbs;
+    const uint32_t pvr_blocks_per_row = player->row_width >> 4;
+    const uint32_t stride = player->frame->display_stride_mbs;
 
-    /* The decoder's rows already have the converter's stride: one DMA of the whole frame,
-       padding blocks included (they are never written; the converter puts them outside the
-       visible part of the texture). Each macroblock is 384 bytes. */
+    /* Send the whole frame in one DMA */
     if(stride == pvr_blocks_per_row && !player->dma_busy) {
-        size_t bytes = (size_t)video_blocks_h * (size_t)pvr_blocks_per_row * 384;
+        size_t bytes = (size_t)video_blocks_h * (size_t)pvr_blocks_per_row * MPEG_MB_BYTES;
         if(pvr_dma_yuv_conv(player->frame->display, bytes, false, NULL, NULL) == 0) {
             player->dma_busy = true;
             return 1;
         }
     }
 
-    /* Store queues, padding each row to the converter's stride */
-    const int pad_blocks_x = pvr_blocks_per_row - video_blocks_w;
+    /* Fallback to using store queues instead of DMA*/
 
-    /*
-     * Each macroblock is 384 bytes = 96 uint32_t
-     * sq_fast_cpy works in 32-byte chunks → 384 / 32 = 12 iterations
-     */
-    const int mb_sq_iters = 384 / 32;
+    /* Store queues, padding each row to the converter's stride */
+    const uint32_t pad_blocks_x = pvr_blocks_per_row - video_blocks_w;
+
+    /* Store queue sends per macroblock */
+    const uint32_t mb_sq_iters = MPEG_MB_BYTES / MPEG_SQ_BYTES;
 
     uint32_t *src = player->frame->display;
     uint32_t *d = SQ_MASK_DEST((void *)PVR_TA_YUV_CONV);
     sq_lock((void *)PVR_TA_YUV_CONV);
 
-    for(int y = 0; y < video_blocks_h; y++) {
+    for(uint32_t y = 0; y < video_blocks_h; y++) {
         /* Upload whole row of real macroblocks */
         sq_fast_cpy(d, src, video_blocks_w * mb_sq_iters);
-        src += 96 * stride;
+        src += (MPEG_MB_BYTES / sizeof(uint32_t)) * stride;
 
         /* Pad row to PVR stride */
-        for(int i = 0; i < pad_blocks_x * mb_sq_iters; i++)
+        for(uint32_t i = 0; i < pad_blocks_x * mb_sq_iters; i++)
             sq_flush(d);
     }
 
     sq_unlock();
+
     return 0;
 }
 
 void mpeg_upload_frame_wait(mpeg_player_t *player) {
     if(!player || !player->dma_busy)
         return;
+
     while(!pvr_dma_ready())
         thd_pass();
+
     player->dma_busy = false;
 }
 
-/* The same wait, decoding audio into the PCM ring instead of spinning (one MP2 frame takes about
-   1.5 ms, so the wait can end up to that much after the DMA) */
+/* The same wait, decoding audio into the PCM ring instead of spinning */
 static void mpeg_upload_frame_wait_decoding(mpeg_player_t *player) {
     if(!player || !player->dma_busy)
         return;
+
     while(!pvr_dma_ready()) {
         if(!pcm_ring_decode_ahead(player))
             thd_pass();
     }
+
     player->dma_busy = false;
 }
 
 void mpeg_upload_frame(mpeg_player_t *player) {
-    mpeg_upload_frame_start(player);
-    mpeg_upload_frame_wait(player);
+    if(!player || !player->frame)
+        return;
+
+    /* Not a frame mpeg_decode_step() just returned: a plain upload */
+    if(!player->step_pending) {
+        /* Called again for the same frame, whose successor is decoded already: the texture
+           still holds it, and `frame` now describes the successor */
+        if(player->step_next_decoded)
+            return;
+        mpeg_upload_frame_start(player);
+        mpeg_upload_frame_wait(player);
+        return;
+    }
+    player->step_pending = false;
+
+    /* The caller's pvr_wait_ready() has just returned at a vblank */
+    uint64_t began = timer_ns_gettime64();
+    if(player->step_waits) {
+        player->step_vblank = began;
+        player->step_vblank_count = pvr_get_vbl_count();
+    }
+
+    /* Manual playback: decode the next frame while the DMA runs, as mpeg_play_ex() does. Only
+       when the decoder will write into another buffer than the one being sent (an I- or
+       P-picture does; a B-picture reuses it and is decoded by mpeg_decode_step() instead). */
+    const uint32_t *shown_buf = player->frame->display;
+    if(mpeg_upload_frame_start(player) &&
+       player->decoder->video_decoder->frame_current.display != shown_buf) {
+        double playback_time = (timer_ns_gettime64() - player->start_time) * 1e-9;
+        mpeg_update_frame_dropping(player, playback_time + player->step_upload);
+        player->step_next = plm_decode_video(player->decoder);
+        player->step_next_decoded = true;
+    }
+    mpeg_upload_frame_wait_decoding(player);
+
+    /* How long the upload took: the next frames are handed out that much early (at most a
+       twentieth of a second) */
+    double took = (timer_ns_gettime64() - began) * 1e-9;
+    player->step_upload = player->step_upload ? 0.75 * player->step_upload + 0.25 * took : took;
+    if(player->step_upload > 0.05)
+        player->step_upload = 0.05;
 }
 
 void mpeg_draw_frame(mpeg_player_t *player) {
@@ -877,16 +1013,16 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
     player->texture_width = next_power_of_two(player->width);
     player->texture_height = next_power_of_two(player->height);
 
-    /* Stride texture: rows as long as the video is wide. The PVR takes row lengths that are a
-       multiple of 32 up to 992; the YUV converter is told the same width, and the decoder lays
-       its rows out without padding so a frame still goes out in one DMA. */
+    /* Use a stride texture when the width is a multiple of 32 up to 992 */
     int txr_flags = PVR_TXRFMT_YUV422 | PVR_TXRFMT_NONTWIDDLED;
     player->row_width = player->texture_width;
-    if(opts->stride_texture && player->decoder->video_decoder &&
+    if(player->decoder->video_decoder &&
        (size_t)player->width != player->texture_width &&
        (player->width & 31) == 0 && player->width <= 992) {
         player->row_width = player->width;
         txr_flags |= PVR_TXRFMT_X32_STRIDE;
+        player->stride_before = pvr_txr_get_stride();
+        player->stride_set = true;
         pvr_txr_set_stride(player->row_width);
         plm_video_set_display_stride_exact(player->decoder->video_decoder, 1);
     }
@@ -905,9 +1041,8 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
                           ((player->row_width >> 4) - 1));
     PVR_GET(PVR_YUV_CFG);
 
-    /* Clear texture to black. In YUV422 that is Y = 0 with both chroma samples at 128; all-zero
-       texels are green, and the bilinear filter blended them into the edges of the picture. */
-    sq_set16(player->texture, 0x0080, player->row_width * player->texture_height * 2);
+    /* Clear the texture to black */
+    sq_set16(player->texture, MPEG_YUV422_BLACK, player->row_width * player->texture_height * 2);
 
     pvr_poly_cxt_t cxt;
     pvr_poly_cxt_txr(&cxt, player->list_type,
@@ -915,32 +1050,37 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
                      player->texture_width, player->texture_height,
                      player->texture,
                      opts->filter_mode);
-    /* Do not wrap at the top and left edges (the opposite edge of the texture is not picture) */
+
+    /* Clamp, so the bilinear filter does not wrap around at the top and left edges and blend
+       in texels from the far side of the texture (a dark line when the video is scaled up) */
     cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
     pvr_poly_compile(&player->hdr, &cxt);
 
-    /* Frame queue: one more texture per queued frame, plus the one on screen. Stops early, or
-       stays off, when video memory runs short. */
     player->q_tex[0] = player->texture;
     player->q_hdr[0] = player->hdr;
     player->q_slots = 1;
     player->q_depth = 0;
-    {
+
+    /* Frame queue enabled: one extra texture per queued frame, as many as video memory allows */
+    if(opts->frame_queue > 0) {
         size_t tex_bytes = player->row_width * player->texture_height * 2;
         int want = opts->frame_queue > MPEG_QUEUE_MAX ? MPEG_QUEUE_MAX : opts->frame_queue;
         while(player->q_slots < want + 1) {
-            pvr_ptr_t t = MPEG_PVR_MALLOC(tex_bytes);
-            if(!t)
+            pvr_ptr_t q_texture = MPEG_PVR_MALLOC(tex_bytes);
+            if(!q_texture)
                 break;
-            sq_set16(t, 0x0080, tex_bytes);
+
+            sq_set16(q_texture, MPEG_YUV422_BLACK, tex_bytes);
             pvr_poly_cxt_txr(&cxt, player->list_type,
                              txr_flags,
                              player->texture_width, player->texture_height,
-                             t, opts->filter_mode);
+                             q_texture, opts->filter_mode);
             cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
+
             pvr_poly_compile(&player->q_hdr[player->q_slots], &cxt);
-            player->q_tex[player->q_slots++] = t;
+            player->q_tex[player->q_slots++] = q_texture;
         }
+
         player->q_depth = player->q_slots - 1;
     }
 
@@ -993,8 +1133,8 @@ static int setup_graphics(mpeg_player_t *player, const mpeg_player_options_t *op
     return 0;
 }
 
-/* Decode one MP2 frame into the PCM ring if it has room. Returns 0 when the ring is full or the audio
-   has ended. */
+/* Decode one audio frame into the PCM ring if it has room. Returns 0
+   when the ring is full or the audio has ended. */
 static int pcm_ring_decode_one(mpeg_player_t *player) {
     if(!player->pcm_ring || player->pcm_ring_used + PCM_FRAME_BYTES > PCM_RING_BYTES)
         return 0;
@@ -1005,23 +1145,32 @@ static int pcm_ring_decode_one(mpeg_player_t *player) {
         return 0;
     }
 
+    /* Calculate write position */
     int w = player->pcm_ring_read + player->pcm_ring_used;
     if(w >= PCM_RING_BYTES)
         w -= PCM_RING_BYTES;
+
+    /* Calculate how much of the frame fits before the end of the ring */
     int first = PCM_RING_BYTES - w;
     if(first > PCM_FRAME_BYTES)
         first = PCM_FRAME_BYTES;
+
+    /* Copy the frame to the write position; if it runs past the end of the ring, the rest wraps
+       around to the start */
     memcpy(player->pcm_ring + w, smp->pcm, first);
     if(first < PCM_FRAME_BYTES)
         memcpy(player->pcm_ring, (const uint8_t *)smp->pcm + first, PCM_FRAME_BYTES - first);
+
     player->pcm_ring_used += PCM_FRAME_BYTES;
+
     return 1;
 }
 
-/* Decode one MP2 frame ahead while the stream is playing, unless the audio has ended */
+/* Decode one audio frame ahead while the stream is playing, unless the audio has ended */
 static int pcm_ring_decode_ahead(mpeg_player_t *player) {
     if(!player->snd_started || player->pcm_ring_eof)
         return 0;
+
     return pcm_ring_decode_one(player);
 }
 
@@ -1043,6 +1192,7 @@ static void *sound_callback(snd_stream_hnd_t hnd, int request_size, int *size_ou
         if(player->pcm_ring_read == PCM_RING_BYTES)
             player->pcm_ring_read = 0;
         *size_out = request_size;
+
         return src;
     }
 
@@ -1087,7 +1237,6 @@ static int setup_audio(mpeg_player_t *player) {
     return 0;
 }
 
-
 /* ---------------------------------------------------------------------------------------------
    Play loop with a queue of decoded frames (mpeg_player_options_t.frame_queue > 0).
 
@@ -1128,8 +1277,8 @@ static int mpeg_queue_present(mpeg_player_t *player) {
 
     double now = mpeg_queue_now(player) + MPEG_QUEUE_LEAD;
 
-    /* A little behind (a slow disc read, say): the waiting frames are shown one per field until
-       the picture has caught up. Far behind: frames are left out instead. */
+    /* Drop queued frames more than MPEG_QUEUE_DROP_LATE overdue (a little late, they are just shown
+       quickly to catch up) */
     while(player->q_count > 1 && now - player->q_time[player->q_head] > MPEG_QUEUE_DROP_LATE) {
         player->q_head = (player->q_head + 1) % player->q_slots;
         player->q_count--;
@@ -1150,16 +1299,19 @@ static int mpeg_queue_present(mpeg_player_t *player) {
 
     pvr_scene_begin();
     pvr_list_begin(player->list_type);
+
     pvr_prim(&player->q_hdr[player->q_head], sizeof(pvr_poly_hdr_t));
     pvr_prim(&player->vert[0], sizeof(pvr_vertex_t));
     pvr_prim(&player->vert[1], sizeof(pvr_vertex_t));
     pvr_prim(&player->vert[2], sizeof(pvr_vertex_t));
     pvr_prim(&player->vert[3], sizeof(pvr_vertex_t));
+
     pvr_list_finish();
     pvr_scene_finish();
 
     player->q_head = (player->q_head + 1) % player->q_slots;
     player->q_count--;
+
     return 1;
 }
 
@@ -1181,15 +1333,13 @@ static int mpeg_queue_try_upload(mpeg_player_t *player) {
 
     int slot = (player->q_head + player->q_count) % player->q_slots;
 
-    /* The converter is set up for the whole texture height and gets fewer rows, and it only goes
-       back to its start (and to a new destination) when the tile accelerator is initialised:
-       writing its address or configuration alone does not do it. No scene is being collected
-       here (checked above), so the initialisation does not lose anything. */
+    /* Point the converter at this slot's texture. It only takes a new address, and restarts at
+       the top of the frame, when the tile accelerator is initialised; that is safe here because
+       no scene is being built (checked above). The read makes sure the write has landed. */
     PVR_SET(PVR_YUV_ADDR, (((uint32_t)player->q_tex[slot]) & 0xffffff));
-    PVR_SET(PVR_YUV_CFG, (((player->texture_height >> 4) - 1) << 8) |
-                          ((player->row_width >> 4) - 1));
     PVR_SET(MPEG_PVR_TA_INIT, MPEG_PVR_TA_INIT_GO);
     (void)PVR_GET(MPEG_PVR_TA_INIT);
+
     player->frame = &player->q_pend[0];
     mpeg_upload_frame_start(player);
     player->frame = NULL;
@@ -1201,6 +1351,7 @@ static int mpeg_queue_try_upload(mpeg_player_t *player) {
     player->q_pend[0] = player->q_pend[1];
     player->q_pend_reused[0] = player->q_pend_reused[1];
     player->q_npend--;
+
     return 1;
 }
 
@@ -1215,6 +1366,7 @@ static bool mpeg_queue_can_decode(mpeg_player_t *player) {
     /* The frame being sent, or the one waiting, sits in the buffer the decoder writes next */
     if(player->q_hold_decode && player->dma_busy)
         return false;
+
     if(player->q_npend == 1 && (player->q_pend_reused[0] || player->dma_busy))
         return false;
 
