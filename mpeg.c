@@ -357,7 +357,8 @@ static bool mpeg_start_playback(mpeg_player_t *player) {
 #define MPEG_SKIP_TO_INTRA_LATE 0.15   /* Seconds behind before jumping to the next I-picture */
 #endif
 
-/* Skip pictures when the video is `late` seconds behind the audio, so it catches back up */
+/* Manual playback only: skip pictures when the video is `late` seconds behind the audio, so it
+   catches back up */
 static void mpeg_update_frame_dropping(mpeg_player_t *player, double late) {
     double period = 1.0 / plm_get_framerate(player->decoder);
 
@@ -1218,7 +1219,6 @@ static int setup_audio(mpeg_player_t *player) {
 #define MPEG_PVR_TA_INIT_GO 0x80000000
 
 #define MPEG_QUEUE_LEAD (1.0 / 60.0)   /* a scene is on screen about one field after it is submitted */
-#define MPEG_QUEUE_DROP_LATE 0.1       /* seconds overdue before a queued frame is left out */
 
 static inline double mpeg_queue_now(mpeg_player_t *player) {
     return (timer_ns_gettime64() - player->start_time) * 1e-9;
@@ -1230,13 +1230,6 @@ static int mpeg_queue_present(mpeg_player_t *player) {
         return 0;
 
     double now = mpeg_queue_now(player) + MPEG_QUEUE_LEAD;
-
-    /* Drop queued frames more than MPEG_QUEUE_DROP_LATE overdue (a little late, they are just shown
-       quickly to catch up) */
-    while(player->q_count > 1 && now - player->q_time[player->q_head] > MPEG_QUEUE_DROP_LATE) {
-        player->q_head = (player->q_head + 1) % player->q_slots;
-        player->q_count--;
-    }
 
     if(now < player->q_time[player->q_head])
         return 0;
@@ -1351,7 +1344,6 @@ static mpeg_play_result_t mpeg_play_queued(mpeg_player_t *player, const mpeg_can
     plm_video_t *video = player->decoder->video_decoder;
     plm_frame_t *decoded;
     bool ended;
-    double newest;             /* time of the last frame the decoder returned */
 
     if(video)
         plm_video_set_slice_callback(video, mpeg_queue_slice_cb, player);
@@ -1366,7 +1358,6 @@ restart:
     player->q_playing = false;
     player->frame = NULL;
     ended = false;
-    newest = 0.0;
 
     while(true) {
         int cancel = mpeg_check_cancel(cancel_options);
@@ -1383,10 +1374,6 @@ restart:
         mpeg_queue_try_upload(player);
 
         if(!ended && mpeg_queue_can_decode(player)) {
-            /* Behind with nothing queued: skip pictures to catch up */
-            if(player->q_playing)
-                mpeg_update_frame_dropping(player, mpeg_queue_now(player) - newest);
-
             mpeg_queue_fill_audio(player);
             player->in_video_decode = true;
             decoded = plm_decode_video(player->decoder);
@@ -1407,7 +1394,6 @@ restart:
             }
 
             /* The decoder's frame structures are reused: keep a copy */
-            newest = decoded->time;
             player->q_pend[player->q_npend] = *decoded;
             player->q_pend_reused[player->q_npend] = decoded->display == video->frame_current.display;
             player->q_npend++;
