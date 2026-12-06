@@ -23,7 +23,10 @@ What is written:
   has not been tried with CRI's own player.
 - IN.mpg's packs, system headers and video packets unchanged.
 - in place of the MP2 packets (stream 0xC0): the ADX data, spread in proportion to time, in
-  packets of at most 2000 bytes without timestamps.
+  packets without timestamps. Each takes exactly the room of the MP2 packet it replaces; the
+  ADX that does not fit (it is about twice the size) goes into extra 2048-byte packets after
+  it. So if IN.mpg is made of 2048-byte units, as ffmpeg's are, OUT.sfd is too, and reading
+  it never leaves a few odd bytes over.
 - every ADX block's scale one lower than ffmpeg wrote it: ffmpeg's encoder means
   "sample = nibble * scale", ADX decoders (pl_mpeg, and real Sofdec files) use scale + 1.
 """
@@ -139,19 +142,37 @@ def main():
 
     out = bytearray(b'Sofdec Stream'.ljust(32, b' ') + bytes(2048 - 32))
     done = 0; seen = 0
-    def emit(upto):
+    def padding(n):
+        """n bytes that hold nothing: a padding packet, which needs at least 7"""
+        return b'\x00\x00\x01\xbe' + struct.pack('>H', n - 6) + b'\x0f' + b'\xff' * (n - 7)
+    def slot(n, upto):
+        """Exactly n bytes: as much ADX as is due (up to byte upto of it), the rest padding"""
         nonlocal done
-        while done < upto:
-            k = min(2000, upto - done)
-            out.extend(b'\x00\x00\x01\xc0' + struct.pack('>H', k + 1) + b'\x0f' + adx[done:done + k]); done += k
+        k = max(0, min(n - 7, upto - done))
+        gap = n - 7 - k
+        if k == 0:
+            return padding(n)
+        stuff = 0
+        if 0 < gap < 7:                     # too small for a padding packet: stuffing bytes
+            stuff = gap; gap = 0
+        data = b'\x00\x00\x01\xc0' + struct.pack('>H', stuff + 1 + k) + b'\xff' * stuff + b'\x0f' + adx[done:done + k]
+        done += k
+        return data + (padding(gap) if gap else b'')
+    # ffmpeg's files are made of 2048-byte units: a packet, with a 12-byte pack header before
+    # some of them. Each MP2 packet becomes an ADX packet of the same length, and the ADX that
+    # has no room there (it is about twice the size) goes into extra 2048-byte packets right
+    # after it, so everything in the output stays on the 2048-byte boundaries it had.
     for i, length, c, es in pk:
         if c == 0xc0:
-            seen += es; emit(len(adx) * seen // total)
-        elif c == 0xb9:
-            emit(len(adx)); out.extend(src[i:i + length])
+            seen += es; due = len(adx) * seen // total
+            out.extend(slot(length, due))
+            while due - done >= 2048 - 7: out.extend(slot(2048, due))
+        elif c == 0xb9:                     # the end code: everything left goes before it
+            while done < len(adx): out.extend(slot(2048, len(adx)))
+            out.extend(src[i:i + length])
         else:
             out.extend(src[i:i + length])
-    emit(len(adx))
+    while done < len(adx): out.extend(slot(2048, len(adx)))
     open(out_path, 'wb').write(out)
 
     seconds = blocks / channels * 32 / rate
