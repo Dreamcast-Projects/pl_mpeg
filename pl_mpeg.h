@@ -1904,7 +1904,15 @@ void plm_buffer_load_file_callback(plm_buffer_t *self, void *user) {
 		plm_buffer_discard_read_bytes(self);
 	}
 
-	size_t bytes_available = self->capacity - self->length;
+	// Whole multiples of 32 bytes only, so the file position and the address read into both
+	// stay 32-byte aligned from the start of the file to its end. A CD read by DMA needs that
+	// to go straight into the buffer; an odd size leaves a few bytes over that have to be
+	// fetched separately. Up to 31 bytes of room wait for the next call. The last read of the
+	// file still comes back as short as the file is.
+	size_t bytes_available = (self->capacity - self->length) & ~(size_t)31;
+	if (bytes_available == 0) {
+		return; // no room yet: not the end of the file
+	}
 	int bytes_read = plm_buffer_ring_fs_read_into(self, bytes_available);
 
 	if (bytes_read <= 0) {
@@ -3402,6 +3410,8 @@ struct plm_video_t {
 	int display_stride_exact;
 	size_t frame_pad;        // unused bytes in front of each frame in frames_data
 	void *alloc_base;        // what to free: the struct sits at a chosen data-cache offset inside it
+	uint16_t *mb_unchanged;          // see plm_video_mb_unchanged(); stored after the frames
+	unsigned int mb_unchanged_now;   // the number of the picture being decoded, << 2
 };
 
 // DCL Gives 6% speedup...(https://github.com/bitbank2/pl_mpeg/blob/master/pl_mpeg.h)
@@ -3438,23 +3448,35 @@ static void plm_fidct_init(float *mtx) {
 }
 
 
-void plm_fidct_sh4_v2(float *blk, float *tmp, uint32_t *out, const float *mtx);
+void plm_fidct_sh4_out(float *blk, float *tmp, uint8_t *d, const float *mtx, const uint8_t *cl, int add);
 
-/* Float IDCT, in place (out may equal blk). Pass 1: even and odd halves through FTRV (E and O
-   matrices), then the column butterflies into tmp (transposed). Pass 2: the same for the rows, plus
-   the 12582912.0 bias that leaves each result's integer in the low mantissa bits. Software-pipelined
-   with the ornio.nilware.io SH7091 pipeline model: each in-place FTRV pass loads the next vector
-   before transforming the current one; the column step loads the next column's e values in its idle
-   load/store slots; pass 2 is unrolled (8 rows) and each row loads three of the next row's o values
-   into the registers the previous row freed (fr4-fr7, fr9-fr11 rotate). For each butterfly
-   a = e + o and b = 2e - a, as before, so results are unchanged. Pass 1 reads 16 bytes past the
-   even halves (blk+128..143, inside the block). r0-r7, fr0-fr11 and XMTRX are clobbered; FPSCR.SZ is
-   toggled and restored. */
+/* Float IDCT of one block, written straight to its 64 pixels at d:
+     add = 0:  d[i] = clamp[result[i]]          (intra block)
+     add = 1:  d[i] = clamp[d[i] + result[i]]   (predicted block plus residual)
+   cl is the clamp table pointer biased by -0x4b400000 (see the output stage below), tmp is 72
+   floats, 8-byte aligned. The coefficients at blk are zeroed afterwards, ready for the next block.
+   Pass 1: even and odd halves through FTRV (E and O matrices), then the column butterflies into
+   tmp (transposed). Pass 2: the same for the rows, plus the 12582912.0 bias that leaves each
+   result's integer in the low mantissa bits. For each butterfly a = e + o and b = 2e - a.
+   Pass 2 and the output are one loop. A row's eight biased results are stored as four pairs at
+   tmp + 256 (b0..b3, then a0..a3), read back as integers, clamped and stored while the next row's
+   floating-point work runs: that work is one instruction per cycle with a free load/store slot
+   beside it, and the output is nearly all loads and stores. The loop body is two rows (their
+   even halves alternate between fv0 and fv12, the odd halves share fr4-fr7); it takes the pixels
+   of the row before and the arithmetic of the next two, so row 0's arithmetic is done before the
+   loop and the last pass computes a ninth row from what lies after the eight (inside tmp), which
+   is not used. Instruction order within the loops from a search over the ornio.nilware.io SH7091
+   pipeline model: 32.5 cycles a row for add = 0 and 41 for add = 1 (pass 2 and the output loops
+   apart were 50 and 58). Pass 1 is software-pipelined with the same model: each in-place FTRV
+   pass loads the next vector before transforming the current one, and the column step loads the
+   next column's e values in its idle load/store slots. Pass 1 reads 16 bytes past the even halves
+   (blk+128..143, inside the block). r0-r7, fr0-fr11 and XMTRX are clobbered; FPSCR.SZ is toggled
+   and restored. */
 __asm__(
 	"\t.section .text.plm_hot,\"ax\"\n"
 	"\t.align 5\n"
-	"\t.global _plm_fidct_sh4_v2\n"
-	"_plm_fidct_sh4_v2:\n\t"
+	"\t.global _plm_fidct_sh4_out\n"
+	"_plm_fidct_sh4_out:\n\t"
 	"mov.l r8,@-r15\n\t"
 	"mov.l r9,@-r15\n\t"
 	"mov #16,r8\n\t"
@@ -3473,6 +3495,7 @@ __asm__(
 	"fmov.s fr13,@-r15\n\t"
 	"fmov.s fr14,@-r15\n\t"
 	"fmov.s fr15,@-r15\n\t"
+	"mov.l r4,@-r15\n\t"
 	"mov.l r7,@-r15\n\t"
 	"mov.l r6,@-r15\n\t"
 	"mov.l r5,@-r15\n\t"
@@ -3690,335 +3713,379 @@ __asm__(
 	"fmov @r7+,xd10\n\t"
 	"fmov @r7+,xd12\n\t"
 	"fmov @r7+,xd14\n\t"
-	"fschg\n\t"
 	"add #64,r7\n\t"
-	"fmov.s @r7,fr8\n\t"
+	"fmov @r7,dr8\n\t"
 	"mov r5,r2\n\t"
 	"mov r5,r3\n\t"
 	"add #127,r3\n\t"
 	"add #1,r3\n\t"
-	"mov.l @(4,r15),r6\n\t"
-	"add #32,r6\n\t"
-	"fmov.s @r2+,fr0\n\t"
-	"fmov.s @r2+,fr1\n\t"
-	"fmov.s @r2+,fr2\n\t"
-	"fmov.s @r2+,fr3\n\t"
+	"fmov @r2+,dr12\n\t"
+	"fmov @r2+,dr14\n\t"
+	"ftrv xmtrx,fv12\n\t"
+	"mov r3,r10\n\t"
+	"add #127,r10\n\t"
+	"add #1,r10\n\t"
+	"fmov @r3+,dr4\n\t"
+	"fmov @r3+,dr6\n\t"
+	"mov r10,r11\n\t"
+	"add #8,r11\n\t"
+	"fmov @r2+,dr0\n\t"
+	"fmov @r2+,dr2\n\t"
 	"ftrv xmtrx,fv0\n\t"
-	"fmov.s @r3+,fr4\n\t"
-	"fmov.s @r3+,fr5\n\t"
-	"fmov.s @r3+,fr6\n\t"
+	"mov r10,r8\n\t"
+	"add #16,r8\n\t"
+	"mov r10,r9\n\t"
+	"add #24,r9\n\t"
+	"mov #60,r0\n\t"
+	"mov.l @(r0,r15),r6\n\t"
+	"mov #64,r0\n\t"
+	"mov.l @(r0,r15),r0\n\t"
+	"mov.l @(4,r15),r4\n\t"
+	"mov #4,r7\n\t"
+	"fadd fr12,fr4\n\t"
+	"fadd fr13,fr5\n\t"
+	"fadd fr14,fr6\n\t"
+	"fadd fr15,fr7\n\t"
+	"fadd fr12,fr12\n\t"
+	"fadd fr13,fr13\n\t"
+	"fadd fr14,fr14\n\t"
+	"fadd fr15,fr15\n\t"
+	"fsub fr4,fr12\n\t"
+	"fsub fr5,fr13\n\t"
+	"fsub fr6,fr14\n\t"
+	"fsub fr7,fr15\n\t"
+	"fadd fr8,fr4\n\t"
+	"fadd fr8,fr5\n\t"
+	"fadd fr8,fr6\n\t"
+	"fadd fr8,fr7\n\t"
+	"fadd fr8,fr12\n\t"
+	"fadd fr8,fr13\n\t"
+	"fadd fr8,fr14\n\t"
+	"fadd fr8,fr15\n\t"
+	"fmov dr4,@r8\n\t"
+	"fmov @r3+,dr4\n\t"
+	"fmov dr6,@r9\n\t"
+	"fmov @r3+,dr6\n\t"
+	"fmov dr12,@r10\n\t"
+	"fmov dr14,@r11\n\t"
+	"tst r0,r0\n\t"
+	"mov r4,r5\n\t"
+	"bt 6f\n\t"
+	"bra 7f\n\t"
+	"add #4,r5\n\t"
+	"\n6:\n\t"
+	"add #4,r4\n\t"
+	"add #8,r5\n\t"
+	"\n1:\n\t"
 	"fadd fr0,fr4\n\t"
-	"fmov.s @r3+,fr7\n\t"
-	"fadd fr1,fr5\n\t"
-	"fmov.s @r2+,fr12\n\t"
-	"fadd fr2,fr6\n\t"
-	"fmov.s @r2+,fr13\n\t"
 	"fadd fr3,fr7\n\t"
-	"fmov.s @r2+,fr14\n\t"
+	"fmov @r2+,dr12\n\t"
+	"fadd fr1,fr5\n\t"
+	"fmov @r2+,dr14\n\t"
 	"fadd fr0,fr0\n\t"
-	"fmov.s @r2+,fr15\n\t"
+	"mov.l @(20,r10),r14\n\t"
+	"fadd fr2,fr6\n\t"
+	"mov.l @(16,r10),r1\n\t"
+	"ftrv xmtrx,fv12\n\t"
+	"add r6,r1\n\t"
+	"mov.l @(28,r10),r12\n\t"
+	"add r6,r14\n\t"
+	"mov.l @(24,r10),r13\n\t"
+	"mov.b @r1,r1\n\t"
+	"add r6,r12\n\t"
+	"add r6,r13\n\t"
+	"mov.b @r14,r14\n\t"
 	"fadd fr1,fr1\n\t"
-	"fmov.s @r3+,fr9\n\t"
-	"fadd fr2,fr2\n\t"
-	"fmov.s @r3+,fr10\n\t"
+	"mov.b @r12,r12\n\t"
+	"mov.b @r13,r13\n\t"
 	"fadd fr3,fr3\n\t"
-	"fmov.s @r3+,fr11\n\t"
+	"mov.b r12,@-r4\n\t"
+	"fadd fr2,fr2\n\t"
+	"fsub fr5,fr1\n\t"
+	"mov.b r13,@-r4\n\t"
+	"fadd fr8,fr5\n\t"
+	"mov.b r14,@-r4\n\t"
+	"fsub fr4,fr0\n\t"
+	"mov.l @(8,r10),r14\n\t"
+	"fadd fr8,fr4\n\t"
+	"mov.l @(4,r10),r13\n\t"
+	"mov.b r1,@-r4\n\t"
+	"fsub fr6,fr2\n\t"
+	"mov.l @r10,r12\n\t"
+	"fsub fr7,fr3\n\t"
+	"mov.l @(12,r10),r1\n\t"
+	"add r6,r14\n\t"
+	"mov.b @r14,r14\n\t"
+	"add r6,r12\n\t"
+	"add r6,r13\n\t"
+	"mov.b @r12,r12\n\t"
+	"fadd fr8,fr3\n\t"
+	"mov.b @r13,r13\n\t"
+	"fadd fr8,fr1\n\t"
+	"mov.b r12,@-r5\n\t"
+	"fadd fr8,fr6\n\t"
+	"fmov dr4,@r8\n\t"
+	"fmov @r3+,dr4\n\t"
+	"fadd fr8,fr0\n\t"
+	"fadd fr8,fr7\n\t"
+	"mov.b r13,@-r5\n\t"
+	"mov.b r14,@-r5\n\t"
+	"fadd fr13,fr5\n\t"
+	"fadd fr8,fr2\n\t"
+	"fmov dr6,@r9\n\t"
+	"add r6,r1\n\t"
+	"fmov @r3+,dr6\n\t"
+	"mov.b @r1,r1\n\t"
+	"add #12,r4\n\t"
+	"mov.l @(20,r10),r14\n\t"
+	"fadd fr12,fr4\n\t"
+	"fadd fr13,fr13\n\t"
+	"mov.l @(24,r10),r13\n\t"
+	"mov.l @(28,r10),r12\n\t"
+	"fadd fr12,fr12\n\t"
+	"fmov dr2,@r11\n\t"
+	"add r6,r14\n\t"
+	"add r6,r13\n\t"
+	"fmov dr0,@r10\n\t"
+	"fsub fr4,fr12\n\t"
+	"mov.b r1,@-r5\n\t"
+	"mov.l @(16,r10),r1\n\t"
+	"fadd fr15,fr7\n\t"
+	"fadd fr14,fr6\n\t"
+	"fmov @r2+,dr0\n\t"
+	"mov.b @r14,r14\n\t"
+	"fadd fr8,fr4\n\t"
+	"mov.b @r13,r13\n\t"
+	"add r6,r12\n\t"
+	"mov.b @r12,r12\n\t"
+	"fadd fr8,fr12\n\t"
+	"fmov @r2+,dr2\n\t"
+	"fadd fr14,fr14\n\t"
+	"add r6,r1\n\t"
+	"mov.b r12,@-r4\n\t"
+	"fadd fr15,fr15\n\t"
+	"mov.b r13,@-r4\n\t"
+	"mov.l @r10,r12\n\t"
+	"fsub fr5,fr13\n\t"
+	"ftrv xmtrx,fv0\n\t"
+	"mov.b r14,@-r4\n\t"
+	"add r6,r12\n\t"
+	"mov.b @r1,r1\n\t"
+	"add #12,r5\n\t"
+	"mov.l @(8,r10),r14\n\t"
+	"mov.l @(4,r10),r13\n\t"
+	"mov.b @r12,r12\n\t"
+	"mov.b r1,@-r4\n\t"
+	"add r6,r13\n\t"
+	"add r6,r14\n\t"
+	"mov.l @(12,r10),r1\n\t"
+	"fadd fr8,fr5\n\t"
+	"mov.b @r14,r14\n\t"
+	"fsub fr6,fr14\n\t"
+	"mov.b r12,@-r5\n\t"
+	"add r6,r1\n\t"
+	"mov.b @r13,r13\n\t"
+	"add #12,r4\n\t"
+	"mov.b @r1,r1\n\t"
+	"fadd fr8,fr6\n\t"
+	"fmov dr4,@r8\n\t"
+	"fmov @r3+,dr4\n\t"
+	"fsub fr7,fr15\n\t"
+	"mov.b r13,@-r5\n\t"
+	"fadd fr8,fr7\n\t"
+	"fadd fr8,fr13\n\t"
+	"mov.b r14,@-r5\n\t"
+	"fadd fr8,fr15\n\t"
+	"mov.b r1,@-r5\n\t"
+	"fadd fr8,fr14\n\t"
+	"fmov dr6,@r9\n\t"
+	"fmov @r3+,dr6\n\t"
+	"add #12,r5\n\t"
+	"fmov dr12,@r10\n\t"
+	"dt r7\n\t"
+	"bf/s 1b\n\t"
+	"fmov dr14,@r11\n\t"
+	"bra 8f\n\t"
+	"nop\n\t"
+	"\n7:\n\t"
+	"fadd fr0,fr4\n\t"
+	"mov.l @r4,r1\n\t"
+	"fadd fr1,fr5\n\t"
+	"fmov @r2+,dr12\n\t"
+	"fmov @r2+,dr14\n\t"
+	"extu.b r1,r12\n\t"
+	"shlr8 r1\n\t"
+	"fadd fr2,fr6\n\t"
+	"extu.b r1,r13\n\t"
+	"mov.l @(16,r10),r0\n\t"
+	"add r6,r12\n\t"
+	"fadd fr3,fr7\n\t"
+	"fadd fr2,fr2\n\t"
+	"mov.b @(r0,r12),r12\n\t"
+	"mov.l @(20,r10),r0\n\t"
+	"shlr8 r1\n\t"
+	"ftrv xmtrx,fv12\n\t"
+	"add r6,r13\n\t"
+	"extu.b r1,r14\n\t"
+	"mov.b @(r0,r13),r13\n\t"
+	"add r6,r14\n\t"
+	"mov.l @(24,r10),r0\n\t"
+	"shlr8 r1\n\t"
+	"mov.b @(r0,r14),r14\n\t"
+	"add r6,r1\n\t"
+	"fadd fr0,fr0\n\t"
+	"mov.l @(28,r10),r0\n\t"
+	"add #4,r4\n\t"
+	"fadd fr1,fr1\n\t"
+	"mov.b @(r0,r1),r1\n\t"
+	"fadd fr3,fr3\n\t"
+	"mov.l @(12,r10),r0\n\t"
+	"mov.b r1,@-r4\n\t"
 	"fsub fr4,fr0\n\t"
 	"fsub fr5,fr1\n\t"
+	"mov.b r14,@-r4\n\t"
+	"fadd fr8,fr4\n\t"
+	"mov.l @r5,r1\n\t"
+	"mov.b r13,@-r4\n\t"
+	"mov.b r12,@-r4\n\t"
+	"extu.b r1,r12\n\t"
+	"add r6,r12\n\t"
+	"fadd fr8,fr1\n\t"
+	"mov.b @(r0,r12),r12\n\t"
+	"shlr8 r1\n\t"
+	"extu.b r1,r13\n\t"
+	"mov.l @(8,r10),r0\n\t"
+	"add r6,r13\n\t"
 	"fsub fr6,fr2\n\t"
+	"mov.b @(r0,r13),r13\n\t"
+	"shlr8 r1\n\t"
+	"mov.l @(4,r10),r0\n\t"
+	"extu.b r1,r14\n\t"
+	"add r6,r14\n\t"
+	"fadd fr8,fr5\n\t"
+	"mov.b @(r0,r14),r14\n\t"
+	"add #4,r5\n\t"
+	"shlr8 r1\n\t"
+	"fmov dr4,@r8\n\t"
+	"fadd fr8,fr2\n\t"
+	"mov.l @r10,r0\n\t"
+	"fmov @r3+,dr4\n\t"
+	"add r6,r1\n\t"
+	"mov.b @(r0,r1),r1\n\t"
+	"fadd fr8,fr6\n\t"
 	"fsub fr7,fr3\n\t"
-	"fadd fr8,fr7\n\t"
-	"fadd fr8,fr6\n\t"
-	"fadd fr8,fr5\n\t"
-	"fadd fr8,fr4\n\t"
+	"mov.l @(16,r10),r0\n\t"
+	"add #8,r4\n\t"
+	"mov.b r1,@-r5\n\t"
+	"mov.b r14,@-r5\n\t"
 	"fadd fr8,fr0\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr1\n\t"
-	"fmov.s fr7,@-r7\n\t"
-	"fadd fr8,fr2\n\t"
-	"fmov.s fr6,@-r7\n\t"
-	"fadd fr8,fr3\n\t"
-	"fmov.s fr5,@-r7\n\t"
-	"fmov.s fr4,@-r7\n\t"
-	"ftrv xmtrx,fv12\n\t"
-	"fmov.s fr0,@-r6\n\t"
-	"fmov.s fr1,@-r6\n\t"
-	"fmov.s fr2,@-r6\n\t"
-	"fmov.s fr3,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr12,fr9\n\t"
-	"fmov.s @r3+,fr4\n\t"
-	"fadd fr13,fr10\n\t"
-	"fmov.s @r2+,fr0\n\t"
-	"fadd fr14,fr11\n\t"
-	"fmov.s @r2+,fr1\n\t"
-	"fadd fr15,fr4\n\t"
-	"fmov.s @r2+,fr2\n\t"
-	"fadd fr12,fr12\n\t"
-	"fmov.s @r2+,fr3\n\t"
-	"fadd fr13,fr13\n\t"
-	"fmov.s @r3+,fr5\n\t"
-	"fadd fr14,fr14\n\t"
-	"fmov.s @r3+,fr6\n\t"
-	"fadd fr15,fr15\n\t"
-	"fmov.s @r3+,fr7\n\t"
-	"fsub fr9,fr12\n\t"
-	"fsub fr10,fr13\n\t"
-	"fsub fr11,fr14\n\t"
-	"fsub fr4,fr15\n\t"
-	"fadd fr8,fr4\n\t"
-	"fadd fr8,fr11\n\t"
-	"fadd fr8,fr10\n\t"
-	"fadd fr8,fr9\n\t"
-	"fadd fr8,fr12\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr13\n\t"
-	"fmov.s fr4,@-r7\n\t"
-	"fadd fr8,fr14\n\t"
-	"fmov.s fr11,@-r7\n\t"
-	"fadd fr8,fr15\n\t"
-	"fmov.s fr10,@-r7\n\t"
-	"fmov.s fr9,@-r7\n\t"
-	"ftrv xmtrx,fv0\n\t"
-	"fmov.s fr12,@-r6\n\t"
-	"fmov.s fr13,@-r6\n\t"
-	"fmov.s fr14,@-r6\n\t"
-	"fmov.s fr15,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr0,fr5\n\t"
-	"fmov.s @r3+,fr9\n\t"
-	"fadd fr1,fr6\n\t"
-	"fmov.s @r2+,fr12\n\t"
-	"fadd fr2,fr7\n\t"
-	"fmov.s @r2+,fr13\n\t"
-	"fadd fr3,fr9\n\t"
-	"fmov.s @r2+,fr14\n\t"
-	"fadd fr0,fr0\n\t"
-	"fmov.s @r2+,fr15\n\t"
-	"fadd fr1,fr1\n\t"
-	"fmov.s @r3+,fr4\n\t"
-	"fadd fr2,fr2\n\t"
-	"fmov.s @r3+,fr10\n\t"
-	"fadd fr3,fr3\n\t"
-	"fmov.s @r3+,fr11\n\t"
-	"fsub fr5,fr0\n\t"
-	"fsub fr6,fr1\n\t"
-	"fsub fr7,fr2\n\t"
-	"fsub fr9,fr3\n\t"
-	"fadd fr8,fr9\n\t"
 	"fadd fr8,fr7\n\t"
-	"fadd fr8,fr6\n\t"
-	"fadd fr8,fr5\n\t"
-	"fadd fr8,fr0\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr1\n\t"
-	"fmov.s fr9,@-r7\n\t"
-	"fadd fr8,fr2\n\t"
-	"fmov.s fr7,@-r7\n\t"
+	"mov.b r13,@-r5\n\t"
+	"dt r7\n\t"
+	"mov.l @r4,r1\n\t"
+	"add #4,r4\n\t"
+	"mov.b r12,@-r5\n\t"
+	"extu.b r1,r12\n\t"
 	"fadd fr8,fr3\n\t"
-	"fmov.s fr6,@-r7\n\t"
-	"fmov.s fr5,@-r7\n\t"
-	"ftrv xmtrx,fv12\n\t"
-	"fmov.s fr0,@-r6\n\t"
-	"fmov.s fr1,@-r6\n\t"
-	"fmov.s fr2,@-r6\n\t"
-	"fmov.s fr3,@-r6\n\t"
-	"add #48,r6\n\t"
+	"add r6,r12\n\t"
+	"fmov dr6,@r9\n\t"
+	"fmov @r3+,dr6\n\t"
+	"shlr8 r1\n\t"
+	"mov.b @(r0,r12),r12\n\t"
+	"extu.b r1,r13\n\t"
+	"add r6,r13\n\t"
+	"mov.l @(20,r10),r0\n\t"
+	"shlr8 r1\n\t"
+	"fmov dr0,@r10\n\t"
+	"extu.b r1,r14\n\t"
+	"mov.b @(r0,r13),r13\n\t"
+	"fadd fr13,fr5\n\t"
+	"mov.l @(24,r10),r0\n\t"
+	"fadd fr15,fr7\n\t"
+	"add r6,r14\n\t"
 	"fadd fr12,fr4\n\t"
-	"fmov.s @r3+,fr5\n\t"
-	"fadd fr13,fr10\n\t"
-	"fmov.s @r2+,fr0\n\t"
-	"fadd fr14,fr11\n\t"
-	"fmov.s @r2+,fr1\n\t"
-	"fadd fr15,fr5\n\t"
-	"fmov.s @r2+,fr2\n\t"
+	"fmov dr2,@r11\n\t"
+	"shlr8 r1\n\t"
+	"mov.b @(r0,r14),r14\n\t"
+	"add r6,r1\n\t"
+	"mov.l @(28,r10),r0\n\t"
+	"fmov @r2+,dr0\n\t"
+	"fadd fr14,fr6\n\t"
+	"mov.b @(r0,r1),r1\n\t"
 	"fadd fr12,fr12\n\t"
-	"fmov.s @r2+,fr3\n\t"
 	"fadd fr13,fr13\n\t"
-	"fmov.s @r3+,fr6\n\t"
-	"fadd fr14,fr14\n\t"
-	"fmov.s @r3+,fr7\n\t"
-	"fadd fr15,fr15\n\t"
-	"fmov.s @r3+,fr9\n\t"
+	"fmov @r2+,dr2\n\t"
+	"mov.b r1,@-r4\n\t"
+	"add #8,r5\n\t"
+	"mov.b r14,@-r4\n\t"
 	"fsub fr4,fr12\n\t"
-	"fsub fr10,fr13\n\t"
-	"fsub fr11,fr14\n\t"
-	"fsub fr5,fr15\n\t"
-	"fadd fr8,fr5\n\t"
-	"fadd fr8,fr11\n\t"
-	"fadd fr8,fr10\n\t"
-	"fadd fr8,fr4\n\t"
-	"fadd fr8,fr12\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr13\n\t"
-	"fmov.s fr5,@-r7\n\t"
-	"fadd fr8,fr14\n\t"
-	"fmov.s fr11,@-r7\n\t"
-	"fadd fr8,fr15\n\t"
-	"fmov.s fr10,@-r7\n\t"
-	"fmov.s fr4,@-r7\n\t"
+	"mov.l @r5,r1\n\t"
+	"fsub fr5,fr13\n\t"
 	"ftrv xmtrx,fv0\n\t"
-	"fmov.s fr12,@-r6\n\t"
-	"fmov.s fr13,@-r6\n\t"
-	"fmov.s fr14,@-r6\n\t"
-	"fmov.s fr15,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr0,fr6\n\t"
-	"fmov.s @r3+,fr4\n\t"
-	"fadd fr1,fr7\n\t"
-	"fmov.s @r2+,fr12\n\t"
-	"fadd fr2,fr9\n\t"
-	"fmov.s @r2+,fr13\n\t"
-	"fadd fr3,fr4\n\t"
-	"fmov.s @r2+,fr14\n\t"
-	"fadd fr0,fr0\n\t"
-	"fmov.s @r2+,fr15\n\t"
-	"fadd fr1,fr1\n\t"
-	"fmov.s @r3+,fr5\n\t"
-	"fadd fr2,fr2\n\t"
-	"fmov.s @r3+,fr10\n\t"
-	"fadd fr3,fr3\n\t"
-	"fmov.s @r3+,fr11\n\t"
-	"fsub fr6,fr0\n\t"
-	"fsub fr7,fr1\n\t"
-	"fsub fr9,fr2\n\t"
-	"fsub fr4,fr3\n\t"
-	"fadd fr8,fr4\n\t"
-	"fadd fr8,fr9\n\t"
-	"fadd fr8,fr7\n\t"
-	"fadd fr8,fr6\n\t"
-	"fadd fr8,fr0\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr1\n\t"
-	"fmov.s fr4,@-r7\n\t"
-	"fadd fr8,fr2\n\t"
-	"fmov.s fr9,@-r7\n\t"
-	"fadd fr8,fr3\n\t"
-	"fmov.s fr7,@-r7\n\t"
-	"fmov.s fr6,@-r7\n\t"
-	"ftrv xmtrx,fv12\n\t"
-	"fmov.s fr0,@-r6\n\t"
-	"fmov.s fr1,@-r6\n\t"
-	"fmov.s fr2,@-r6\n\t"
-	"fmov.s fr3,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr12,fr5\n\t"
-	"fmov.s @r3+,fr6\n\t"
-	"fadd fr13,fr10\n\t"
-	"fmov.s @r2+,fr0\n\t"
-	"fadd fr14,fr11\n\t"
-	"fmov.s @r2+,fr1\n\t"
-	"fadd fr15,fr6\n\t"
-	"fmov.s @r2+,fr2\n\t"
-	"fadd fr12,fr12\n\t"
-	"fmov.s @r2+,fr3\n\t"
-	"fadd fr13,fr13\n\t"
-	"fmov.s @r3+,fr4\n\t"
+	"mov.b r13,@-r4\n\t"
+	"mov.b r12,@-r4\n\t"
+	"extu.b r1,r12\n\t"
+	"shlr8 r1\n\t"
+	"mov.l @(12,r10),r0\n\t"
+	"add r6,r12\n\t"
+	"mov.b @(r0,r12),r12\n\t"
+	"extu.b r1,r13\n\t"
+	"mov.l @(8,r10),r0\n\t"
+	"shlr8 r1\n\t"
 	"fadd fr14,fr14\n\t"
-	"fmov.s @r3+,fr7\n\t"
+	"add r6,r13\n\t"
+	"extu.b r1,r14\n\t"
+	"mov.b @(r0,r13),r13\n\t"
+	"add r6,r14\n\t"
+	"mov.l @(4,r10),r0\n\t"
+	"fadd fr8,fr4\n\t"
+	"shlr8 r1\n\t"
+	"mov.b @(r0,r14),r14\n\t"
+	"mov.l @r10,r0\n\t"
+	"fadd fr8,fr5\n\t"
+	"add r6,r1\n\t"
 	"fadd fr15,fr15\n\t"
-	"fmov.s @r3+,fr9\n\t"
-	"fsub fr5,fr12\n\t"
-	"fsub fr10,fr13\n\t"
-	"fsub fr11,fr14\n\t"
-	"fsub fr6,fr15\n\t"
+	"mov.b @(r0,r1),r1\n\t"
+	"fsub fr6,fr14\n\t"
+	"fmov dr4,@r8\n\t"
 	"fadd fr8,fr6\n\t"
-	"fadd fr8,fr11\n\t"
-	"fadd fr8,fr10\n\t"
-	"fadd fr8,fr5\n\t"
-	"fadd fr8,fr12\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
+	"add #4,r5\n\t"
+	"fmov @r3+,dr4\n\t"
+	"mov.b r1,@-r5\n\t"
 	"fadd fr8,fr13\n\t"
-	"fmov.s fr6,@-r7\n\t"
-	"fadd fr8,fr14\n\t"
-	"fmov.s fr11,@-r7\n\t"
-	"fadd fr8,fr15\n\t"
-	"fmov.s fr10,@-r7\n\t"
-	"fmov.s fr5,@-r7\n\t"
-	"ftrv xmtrx,fv0\n\t"
-	"fmov.s fr12,@-r6\n\t"
-	"fmov.s fr13,@-r6\n\t"
-	"fmov.s fr14,@-r6\n\t"
-	"fmov.s fr15,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr0,fr4\n\t"
-	"fmov.s @r3+,fr5\n\t"
-	"fadd fr1,fr7\n\t"
-	"fmov.s @r2+,fr12\n\t"
-	"fadd fr2,fr9\n\t"
-	"fmov.s @r2+,fr13\n\t"
-	"fadd fr3,fr5\n\t"
-	"fmov.s @r2+,fr14\n\t"
-	"fadd fr0,fr0\n\t"
-	"fmov.s @r2+,fr15\n\t"
-	"fadd fr1,fr1\n\t"
-	"fmov.s @r3+,fr6\n\t"
-	"fadd fr2,fr2\n\t"
-	"fmov.s @r3+,fr10\n\t"
-	"fadd fr3,fr3\n\t"
-	"fmov.s @r3+,fr11\n\t"
-	"fsub fr4,fr0\n\t"
-	"fsub fr7,fr1\n\t"
-	"fsub fr9,fr2\n\t"
-	"fsub fr5,fr3\n\t"
-	"fadd fr8,fr5\n\t"
-	"fadd fr8,fr9\n\t"
+	"fsub fr7,fr15\n\t"
+	"mov.b r14,@-r5\n\t"
 	"fadd fr8,fr7\n\t"
-	"fadd fr8,fr4\n\t"
-	"fadd fr8,fr0\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr1\n\t"
-	"fmov.s fr5,@-r7\n\t"
-	"fadd fr8,fr2\n\t"
-	"fmov.s fr9,@-r7\n\t"
-	"fadd fr8,fr3\n\t"
-	"fmov.s fr7,@-r7\n\t"
-	"fmov.s fr4,@-r7\n\t"
-	"ftrv xmtrx,fv12\n\t"
-	"fmov.s fr0,@-r6\n\t"
-	"fmov.s fr1,@-r6\n\t"
-	"fmov.s fr2,@-r6\n\t"
-	"fmov.s fr3,@-r6\n\t"
-	"add #48,r6\n\t"
-	"fadd fr12,fr6\n\t"
-	"fmov.s @r3+,fr4\n\t"
-	"fadd fr13,fr10\n\t"
-	"fadd fr14,fr11\n\t"
-	"fadd fr15,fr4\n\t"
-	"fadd fr12,fr12\n\t"
-	"fadd fr13,fr13\n\t"
-	"fadd fr14,fr14\n\t"
-	"fadd fr15,fr15\n\t"
-	"fsub fr6,fr12\n\t"
-	"fsub fr10,fr13\n\t"
-	"fsub fr11,fr14\n\t"
-	"fsub fr4,fr15\n\t"
-	"fadd fr8,fr4\n\t"
-	"fadd fr8,fr11\n\t"
-	"fadd fr8,fr10\n\t"
-	"fadd fr8,fr6\n\t"
-	"fadd fr8,fr12\n\t"
-	"mov r6,r7\n\t"
-	"add #-16,r7\n\t"
-	"fadd fr8,fr13\n\t"
-	"fmov.s fr4,@-r7\n\t"
+	"mov.b r13,@-r5\n\t"
 	"fadd fr8,fr14\n\t"
-	"fmov.s fr11,@-r7\n\t"
+	"mov.b r12,@-r5\n\t"
+	"fmov dr6,@r9\n\t"
+	"fadd fr8,fr12\n\t"
+	"fmov @r3+,dr6\n\t"
 	"fadd fr8,fr15\n\t"
-	"fmov.s fr10,@-r7\n\t"
-	"fmov.s fr6,@-r7\n\t"
-	"fmov.s fr12,@-r6\n\t"
-	"fmov.s fr13,@-r6\n\t"
-	"fmov.s fr14,@-r6\n\t"
-	"fmov.s fr15,@-r6\n\t"
-	"add #12,r15\n\t"
+	"add #8,r5\n\t"
+	"fmov dr12,@r10\n\t"
+	"add #8,r4\n\t"
+	"bt 8f\n\t"
+	"bra 7b\n\t"
+	"fmov dr14,@r11\n\t"
+	"\n8:\n\t"
+	"mov.l @(12,r15),r5\n\t"
+	"mov #1,r0\n\t"
+	"shll8 r0\n\t"
+	"add r0,r5\n\t"
+	"fldi0 fr0\n\t"
+	"fldi0 fr1\n\t"
+	"mov #8,r1\n\t"
+	"\n9:\n\t"
+	"fmov dr0,@-r5\n\t"
+	"fmov dr0,@-r5\n\t"
+	"dt r1\n\t"
+	"fmov dr0,@-r5\n\t"
+	"bf/s 9b\n\t"
+	"fmov dr0,@-r5\n\t"
+	"fschg\n\t"
+	"add #16,r15\n\t"
 	"fmov.s @r15+,fr15\n\t"
 	"fmov.s @r15+,fr14\n\t"
 	"fmov.s @r15+,fr13\n\t"
@@ -4325,7 +4392,7 @@ __asm__(
 "	swap.b	r2,r2\n"             /* nxt */
 "	add	#8,r8\n"             /* widx */
 "	mov.l	@(16,r4),r9\n"        /* REST */
-"	mov.w	.Lm_2047,r11\n"
+"	mov.w	.Lm_1023,r11\n"
 "	mov	#-23,r12\n"
 "	mov.l	@(28,r4),r13\n"       /* ni */
 "	mov.l	@(56,r4),r0\n"
@@ -4342,8 +4409,8 @@ __asm__(
 "	bra	.Lm_first\n"
 "	mov	r9,r4\n"
 "	.align	2\n"
-".Lm_2047:\n"
-"	.short	2047\n"
+".Lm_1023:\n"
+"	.short	1023\n"
 "	.short	0\n"
 ".Lm_done_near:\n"
 "	bra	.Lm_done\n"
@@ -4477,18 +4544,21 @@ __asm__(
 "	bra	.Lm_next2\n"
 "	mov.b	r5,@(r0,r6)\n"
 /* The token loop, one coefficient per pass, in the order the SH7091 pipeline model scores best
-   (26 cycles). MPEG-1: v = (2|level| + non_intra) * q * W / 16 (truncating), even v -> v - 1 (0
-   stays 0), sign restored, clipped to [-2048, 2047].
+   (21 cycles; 26 before the odd/sign/clip step below). MPEG-1: v = (2|level| + non_intra) * q * W
+   / 16 (truncating), even v -> v - 1 (0 stays 0), sign restored, clipped to [-2048, 2047].
+   With p the product, k = (p - 16) >> 5 (one logical shift) makes 2k + 1 exactly that odd value,
+   and 2(k ^ sign) + 1 the signed one, which is a rotcl with T set; the compare that sets T is the
+   clip test (k <= 1023), so the rotcl sits in the loop branch's delay slot. v = 0 makes p - 16
+   negative and k huge, so it fails the same test: the code after the branch (rare) redoes v from
+   MACL and gives 0, 2047 or -2048.
    The previous coefficient is finished while this token's table entry loads: on entry r6 = its
-   magnitude after oddification and the clip test, r4 = its sign, r0 = its block offset; the sign,
-   the conversion to float and the store pair with the four byte loads. The store is done before
-   the special-entry branch, so every exit from the loop leaves nothing pending.
+   signed value, r0 = its block offset; the conversion to float and the store pair with the four
+   byte loads. The store is done before the special-entry branch, so every exit from the loop
+   leaves nothing pending.
    r5 walks the qz table (quantiser product, block offset per coefficient index); an index past 63
    reads an entry whose offset is negative. r14 holds the entry pointer, then the next token's
-   window. r11 = 2047, r12 = -23. */
+   window. r7 is the token length, then -5. r11 = 1023, r12 = -23. */
 ".Lm_tok:\n"
-"	xor	r4,r6\n"
-"	sub	r4,r6\n"                /* sign */
 "	mov.b	@r14+,r7\n"           /* 4 * run */
 "	lds	r6,fpul\n"
 "	add	r7,r5\n"                /* this coefficient's qz entry */
@@ -4508,30 +4578,33 @@ __asm__(
 "	bt/s	.Lm_cross\n"
 "	shld	r7,r1\n"
 ".Lm_consumed:\n"
+"	mov	#-5,r7\n"
 "	mov	r2,r14\n"               /* look up the next token now; it is loaded at the top of the next pass */
-"	sts	macl,r6\n"
+"	sts	macl,r6\n"              /* p = 16v + remainder */
 "	shld	r3,r14\n"
 "	mov.w	@r5+,r0\n"            /* block offset; r5 = next index's entry */
 "	or	r1,r14\n"
 "	cmp/pz	r0\n"                /* negative: coefficient index past 63 */
-"	shlr2	r6\n"
-"	shlr2	r6\n"
+"	add	#-16,r6\n"
+"	shld	r7,r6\n"               /* k = (p - 16) >> 5, so 2k + 1 is v made odd toward zero */
 "	bf	.Lm_inv_near\n"
-"	cmp/pl	r6\n"
 "	shld	r12,r14\n"
-"	movt	r7\n"
-"	sub	r7,r6\n"
-"	or	r7,r6\n"                 /* oddify toward zero */
 "	shll2	r14\n"
-"	cmp/gt	r11,r6\n"
-"	bt	.Lm_hi\n"
-".Lm_hi_back:\n"
-"	bra	.Lm_tok\n"
 "	add	r9,r14\n"
-".Lm_hi:\n"                   /* magnitude that the sign step turns into 2047, or -2048 */
+"	cmp/ge	r6,r11\n"            /* T = k <= 1023; v = 0 gives a huge k */
+"	xor	r4,r6\n"                /* k, or ~k for a negative coefficient */
+"	bt/s	.Lm_tok\n"
+"	rotcl	r6\n"                 /* 2k + 1, or -(2k + 1): T is 1 here */
+"	sts	macl,r6\n"              /* rare: v is 0, or the value clips */
+"	shlr2	r6\n"
+"	shlr2	r6\n"
+"	tst	r6,r6\n"
+"	bt	.Lm_tok\n"              /* 0 stays 0 */
 "	mov	r11,r6\n"
-"	bra	.Lm_hi_back\n"
-"	sub	r4,r6\n"
+"	add	r6,r6\n"
+"	add	#1,r6\n"                /* 2047 */
+"	bra	.Lm_tok\n"
+"	xor	r4,r6\n"                /* or -2048 */
 ".Lm_inv_near:\n"
 "	bra	.Lm_invalid\n"
 "	nop\n"
@@ -4902,6 +4975,9 @@ void plm_video_set_display_stride_exact(plm_video_t *self, int exact) {
 	while (!exact && (stride & (stride - 1))) {
 		stride += stride & -stride;
 	}
+	if (stride != self->display_stride_mbs) {
+		self->mb_unchanged_now += 8;   // the macroblocks move: no run carries over (see plm_video_mb_unchanged)
+	}
 	self->display_stride_mbs = stride;
 	self->frame_current.display_stride_mbs = (unsigned int)stride;
 	self->frame_forward.display_stride_mbs = (unsigned int)stride;
@@ -5131,7 +5207,7 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	size_t frame_bytes = frame_pad + display_size;
 
 	// DCL DIFF
-	self->frames_data = (uint8_t *)PLM_MEMALIGN(32, frame_bytes * 3);
+	self->frames_data = (uint8_t *)PLM_MEMALIGN(32, frame_bytes * 3 + (size_t)self->mb_size * sizeof(uint16_t));
 	if(!self->frames_data) {
 		fprintf(stderr, "Out of memory for self->frames_data. [plm_video_decode_sequence_header]\n");
 		return FALSE;
@@ -5140,6 +5216,9 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	plm_video_init_frame(self, &self->frame_current, self->frames_data + frame_bytes * 0);
 	plm_video_init_frame(self, &self->frame_forward, self->frames_data + frame_bytes * 1);
 	plm_video_init_frame(self, &self->frame_backward, self->frames_data + frame_bytes * 2);
+	self->mb_unchanged = (uint16_t *)(self->frames_data + frame_bytes * 3);
+	memset(self->mb_unchanged, 0, (size_t)self->mb_size * sizeof(uint16_t));
+	self->mb_unchanged_now = 8;
 
 	self->qm_cached_scale[0] = self->qm_cached_scale[1] = -1;   // matrices may have changed
 	self->has_sequence_header = TRUE;
@@ -5227,6 +5306,14 @@ void plm_video_decode_picture(plm_video_t *self) {
 		self->frame_forward = self->frame_backward;
 	}
 
+	// Number this picture for plm_video_mb_unchanged(). The entries are 16 bits wide, so the
+	// numbers start over (and every run with them) before they no longer fit.
+	self->mb_unchanged_now += 4;
+	if (self->mb_unchanged_now > 0xfff0) {
+		memset(self->mb_unchanged, 0, (size_t)self->mb_size * sizeof(uint16_t));
+		self->mb_unchanged_now = 8;
+	}
+
 	// Find first slice start code; skip extension and user data
 	do {
 		self->start_code = plm_buffer_next_start_code(self->buffer);
@@ -5285,6 +5372,33 @@ PLM_HOT void plm_video_decode_slice(plm_video_t *self, int slice) {
 	);
 }
 
+// A macroblock of a P-picture that is a plain copy of the same macroblock of its reference
+// (skipped, or no motion and nothing coded) needs no copy at all if it was one in the two
+// pictures before as well. The three frame buffers take turns, so the buffer being written still
+// holds this macroblock as it was three pictures back, and it has not changed since.
+// `same` says the current macroblock is such a copy. mb_unchanged holds, per macroblock, the
+// number of the picture that last decoded it (<< 2) and for how many pictures in a row, up to 2,
+// it has been a copy. An entry that is not from the picture just before counts as no run: that
+// covers B-pictures (they write the buffer the next reference picture gets, and their macroblocks
+// are never counted as copies) and pictures of which only a part was decoded. A picture that is
+// dropped gets no number and writes nothing.
+// Returns 1 if the prediction can be left out.
+static inline __attribute__((always_inline)) int plm_video_mb_unchanged(plm_video_t *self, int same) {
+	uint16_t *e = &self->mb_unchanged[self->macroblock_address];
+	unsigned int now = self->mb_unchanged_now;
+	unsigned int run = (unsigned int)*e - (now - 4);
+	if (!same) {
+		*e = (uint16_t)now;
+		return 0;
+	}
+	if (run == 2) {
+		*e = (uint16_t)(now + 2);
+		return 1;
+	}
+	*e = (uint16_t)(now + (run < 2 ? run + 1 : 1));
+	return 0;
+}
+
 PLM_HOT void plm_video_decode_macroblock(plm_video_t *self) {
 	// Decode increment
 	int increment = 0;
@@ -5331,7 +5445,9 @@ PLM_HOT void plm_video_decode_macroblock(plm_video_t *self) {
 		// Predict skipped macroblocks
 		while (increment > 1) {
 			plm_video_advance_macroblock(self);
-		plm_video_predict_macroblock(self);
+			if (!plm_video_mb_unchanged(self, self->picture_type == PLM_VIDEO_PICTURE_TYPE_PREDICTIVE)) {
+				plm_video_predict_macroblock(self);
+			}
 			increment--;
 		}
 		plm_video_advance_macroblock(self);
@@ -5363,6 +5479,7 @@ PLM_HOT void plm_video_decode_macroblock(plm_video_t *self) {
 		// Intra-coded macroblocks reset motion vectors
 		self->motion_backward.h = self->motion_forward.h = 0;
 		self->motion_backward.v = self->motion_forward.v = 0;
+		plm_video_mb_unchanged(self, 0);
 	}
 	else {
 		// Non-intra macroblocks reset DC predictors
@@ -5371,7 +5488,12 @@ PLM_HOT void plm_video_decode_macroblock(plm_video_t *self) {
 		self->dc_predictor[2] = 128;
 
 		plm_video_decode_motion_vectors(self);
-		plm_video_predict_macroblock(self);
+		int same = self->picture_type == PLM_VIDEO_PICTURE_TYPE_PREDICTIVE &&
+			!(self->macroblock_type & 0x02) &&
+			!(self->motion_forward.h | self->motion_forward.v);
+		if (!plm_video_mb_unchanged(self, same)) {
+			plm_video_predict_macroblock(self);
+		}
 	}
 
 	// Decode blocks
@@ -6087,41 +6209,164 @@ static int plm_video_decode_mb_coefs(plm_video_t *self, int cbp) {
 }
 
 // IDCT of a block whose only coefficients are (0,0), (0,1) and (1,0) (n <= 3: 37-46% of the coded
-// non-DC blocks at 4 Mbit/s). The same operations as plm_fidct_sh4_v2 on that input, with each FTRV
-// reduced to its one non-zero product: pass 1 columns 0 and 1, pass 2 rows with the butterfly
-// a = e + o, b = 2e - a and the magic number added last. No multiply-add contraction, so every
-// product and sum is rounded as the assembly rounds it. Output in place, as the full IDCT's.
-// Pass 2 when pass 1 left only columns 0 and 1 non-zero: every row's even and odd FTRV inputs have
-// one non-zero entry, so each reduces to one product (as the full kernel rounds it).
-static inline __attribute__((always_inline)) void plm_fidct_pass2_c01(const float *y0, const float *y1, float *blk, const float *mtx) {
-	const float E0 = mtx[0], E1 = mtx[1], E2 = mtx[2], E3 = mtx[3];
-	const float O0 = mtx[16], O1 = mtx[17], O2 = mtx[18], O3 = mtx[19];
-	const float magic = mtx[32];
-	plm_float_alias *out = (plm_float_alias *)blk;
-	for (int r = 0; r < 8; r++, out += 8) {
-		float u = y0[r], v = y1[r];
-		float e0 = E0 * u, e1 = E1 * u, e2 = E2 * u, e3 = E3 * u;
-		float o0 = O0 * v, o1 = O1 * v, o2 = O2 * v, o3 = O3 * v;
-		float a0 = e0 + o0, a1 = e1 + o1, a2 = e2 + o2, a3 = e3 + o3;
-		float b0 = (e0 + e0) - a0, b1 = (e1 + e1) - a1, b2 = (e2 + e2) - a2, b3 = (e3 + e3) - a3;
-		out[0] = a0 + magic; out[1] = a1 + magic; out[2] = a2 + magic; out[3] = a3 + magic;
-		out[7] = b0 + magic; out[6] = b1 + magic; out[5] = b2 + magic; out[4] = b3 + magic;
-	}
-}
-static PLM_HOT __attribute__((optimize("fp-contract=off"))) void plm_fidct_sparse3(float *blk, const float *mtx) {
-	const float E0 = mtx[0], E1 = mtx[1], E2 = mtx[2], E3 = mtx[3];
-	const float O0 = mtx[16], O1 = mtx[17], O2 = mtx[18], O3 = mtx[19];
-	float f00 = blk[PLM_FIDCT_POS(0)], f01 = blk[PLM_FIDCT_POS(1)], f10 = blk[PLM_FIDCT_POS(8)];
-	float y0[8], y1[8];
-#define PLM_SP3_P1(K, EK, OK) do { \
-		float e = EK * f00, o = OK * f10, a = e + o, e1 = EK * f01; \
-		y0[K] = a; y0[7 - K] = (e + e) - a; \
-		y1[K] = e1; y1[7 - K] = (e1 + e1) - e1; \
-	} while (0)
-	PLM_SP3_P1(0, E0, O0); PLM_SP3_P1(1, E1, O1); PLM_SP3_P1(2, E2, O2); PLM_SP3_P1(3, E3, O3);
-#undef PLM_SP3_P1
-	plm_fidct_pass2_c01(y0, y1, blk, mtx);
-}
+// non-DC blocks at 4 Mbit/s). The same operations as plm_fidct_sh4_out on that input, with each FTRV
+// reduced to its one non-zero product, each product and sum a separate instruction so it is
+// rounded as the full kernel rounds it. Output in place, as the full IDCT's.
+// With E[k] = mtx[k], O[k] = mtx[16 + k], magic = mtx[32], and f00, f01, f10 the coefficients:
+//   pass 1, K = 0..3:  e = E[K] * f00, o = O[K] * f10, y0[K] = e + o, y0[7-K] = (e + e) - y0[K],
+//                      v[K] = E[K] * f01   (column 1 is the same in rows K and 7-K)
+//   pass 2, row r:     e = E[k] * y0[r], o = O[k] * v[r], a = e + o, b = (e + e) - a,
+//                      out[k] = a + magic, out[7-k] = b + magic   (k = 0..3)
+// Pass 1 pushes y0[7-K], y0[K] and v[K] on the stack; pass 2 pops them, so it does rows 3 and 4,
+// then 2 and 5, and so on. The O[k] * v products are computed once for the two rows of a pair.
+// Each row's stores run backwards from the row's end.
+void plm_fidct_sparse3(float *blk, const float *mtx);
+__asm__(
+"	.section .text.plm_hot,\"ax\"\n"
+"	.align	2\n"
+"	.global	_plm_fidct_sparse3\n"
+"_plm_fidct_sparse3:\n"
+"	fmov	fr12,@-r15\n"
+"	mov	r4,r7\n"
+"	fmov	fr13,@-r15\n"
+"	add	#64,r7\n"
+"	fmov	@r4,fr8\n"            /* f00 */
+"	add	#64,r7\n"             /* r7 = blk + 128: f10, and the end of row 3 */
+"	mov	#16,r0\n"
+"	mov	r5,r6\n"
+"	fmov	@(r0,r4),fr10\n"      /* f01 */
+"	add	#64,r6\n"             /* r6 = O */
+"	fmov	@r7,fr9\n"            /* f10 */
+"	mov	#4,r3\n"
+"1:\n"
+"	fmov	@r5+,fr0\n"
+"	dt	r3\n"
+"	fmov	@r6+,fr1\n"
+"	fmov	fr0,fr2\n"
+"	fmul	fr8,fr0\n"            /* e */
+"	fmul	fr9,fr1\n"            /* o */
+"	fmul	fr10,fr2\n"           /* v[K] */
+"	fmov	fr0,fr3\n"
+"	fadd	fr1,fr0\n"            /* y0[K] = e + o */
+"	fadd	fr3,fr3\n"
+"	fsub	fr0,fr3\n"            /* y0[7-K] = (e + e) - y0[K] */
+"	fmov	fr3,@-r15\n"
+"	fmov	fr0,@-r15\n"
+"	bf/s	1b\n"
+"	fmov	fr2,@-r15\n"
+"	add	#-16,r6\n"
+"	mov	r6,r2\n"
+"	add	#-16,r5\n"
+"	add	#64,r2\n"
+"	mov	r7,r1\n"
+"	fmov	@r2,fr12\n"           /* magic */
+"	add	#32,r1\n"             /* r1 = end of row 4 */
+"	mov	#4,r3\n"
+"2:\n"
+/* v[K], the four O[k] * v, then rows K (r7) and 7-K (r1), interleaved in the order a search over
+   the SH7091 pipeline model gave (62 cycles a pair; straight stage order is 78) */
+"	fmov	@r6+,fr8\n"
+"	fmov	@r15+,fr13\n"
+"	fmov	@r6+,fr9\n"
+"	fmul	fr13,fr8\n"
+"	fmov	@r6+,fr10\n"
+"	fmul	fr13,fr9\n"
+"	fmov	@r6+,fr11\n"
+"	fmov	@r5+,fr0\n"
+"	fmul	fr13,fr10\n"
+"	fmul	fr13,fr11\n"
+"	fmov	@r15+,fr13\n"
+"	fmov	@r5+,fr1\n"
+"	fmul	fr13,fr0\n"
+"	fmov	@r5+,fr2\n"
+"	fmul	fr13,fr1\n"
+"	fmov	@r5+,fr3\n"
+"	fmul	fr13,fr2\n"
+"	fmov	fr0,fr4\n"
+"	fmul	fr13,fr3\n"
+"	fmov	fr1,fr5\n"
+"	fadd	fr8,fr0\n"
+"	fadd	fr4,fr4\n"
+"	fadd	fr5,fr5\n"
+"	fmov	fr3,fr7\n"
+"	fadd	fr7,fr7\n"
+"	fmov	@r15+,fr13\n"
+"	fmov	fr2,fr6\n"
+"	fadd	fr9,fr1\n"
+"	add	#-16,r6\n"
+"	fsub	fr0,fr4\n"
+"	fadd	fr6,fr6\n"
+"	fadd	fr10,fr2\n"
+"	fsub	fr1,fr5\n"
+"	add	#-16,r5\n"
+"	fadd	fr11,fr3\n"
+"	fsub	fr2,fr6\n"
+"	fadd	fr12,fr4\n"
+"	fsub	fr3,fr7\n"
+"	fadd	fr12,fr5\n"
+"	fadd	fr12,fr6\n"
+"	fmov	fr4,@-r7\n"
+"	fmov	fr5,@-r7\n"
+"	fadd	fr12,fr7\n"
+"	fmov	fr6,@-r7\n"
+"	fadd	fr12,fr3\n"
+"	fmov	fr7,@-r7\n"
+"	fadd	fr12,fr2\n"
+"	fadd	fr12,fr1\n"
+"	fmov	fr3,@-r7\n"
+"	fmov	fr2,@-r7\n"
+"	fadd	fr12,fr0\n"
+"	fmov	fr1,@-r7\n"
+"	fmov	fr0,@-r7\n"
+"	fmov	@r5+,fr0\n"
+"	fmov	@r5+,fr1\n"
+"	fmov	@r5+,fr2\n"
+"	fmul	fr13,fr0\n"
+"	fmul	fr13,fr1\n"
+"	fmov	@r5+,fr3\n"
+"	fmul	fr13,fr2\n"
+"	fmov	fr0,fr4\n"
+"	fmul	fr13,fr3\n"
+"	fadd	fr8,fr0\n"
+"	fadd	fr4,fr4\n"
+"	fmov	fr1,fr5\n"
+"	add	#-16,r5\n"
+"	fadd	fr9,fr1\n"
+"	fmov	fr2,fr6\n"
+"	fadd	fr5,fr5\n"
+"	fsub	fr0,fr4\n"
+"	fadd	fr10,fr2\n"
+"	fmov	fr3,fr7\n"
+"	fadd	fr6,fr6\n"
+"	fadd	fr11,fr3\n"
+"	fadd	fr7,fr7\n"
+"	fsub	fr1,fr5\n"
+"	fadd	fr12,fr4\n"
+"	fsub	fr2,fr6\n"
+"	fsub	fr3,fr7\n"
+"	fadd	fr12,fr5\n"
+"	fadd	fr12,fr6\n"
+"	fmov	fr4,@-r1\n"
+"	fmov	fr5,@-r1\n"
+"	fadd	fr12,fr7\n"
+"	fadd	fr12,fr3\n"
+"	fmov	fr6,@-r1\n"
+"	fadd	fr12,fr2\n"
+"	fmov	fr7,@-r1\n"
+"	fmov	fr3,@-r1\n"
+"	fadd	fr12,fr1\n"
+"	fadd	fr12,fr0\n"
+"	fmov	fr2,@-r1\n"
+"	fmov	fr1,@-r1\n"
+"	fmov	fr0,@-r1\n"
+"	dt	r3\n"
+"	bf/s	2b\n"
+"	add	#64,r1\n"
+"	fmov	@r15+,fr13\n"
+"	rts\n"
+"	fmov	@r15+,fr12\n"
+"	.text\n"
+);
 
 PLM_HOT static void plm_video_output_block(plm_video_t *self, int block, uint32_t *mb_display, float *coefs, int n) {
 	int block_offset = (block < 4) ? (32 + (block << 4)) : (block == 4 ? 0 : 16);
@@ -6146,15 +6391,17 @@ PLM_HOT static void plm_video_output_block(plm_video_t *self, int block, uint32_
 		}
 	}
 	else {
+		const uint8_t *cl = (const uint8_t *)((uintptr_t)clamp - PLM_FIDCT_MAGIC_BITS);
 		if (n <= 3) {
 			plm_fidct_sparse3(coefs, plm_fidct_mtx);
 		}
 		else
 		{
-			float ftmp[64] __attribute__((aligned(8)));
-			plm_fidct_sh4_v2(coefs, ftmp, (uint32_t *)coefs, plm_fidct_mtx);
+			// The full IDCT writes the pixels itself (and zeroes the coefficients)
+			float ftmp[72] __attribute__((aligned(8)));   // 64 for pass 1, 8 for a row's results
+			plm_fidct_sh4_out(coefs, ftmp, d, plm_fidct_mtx, cl, !self->macroblock_intra);
+			return;
 		}
-		const uint8_t *cl = (const uint8_t *)((uintptr_t)clamp - PLM_FIDCT_MAGIC_BITS);
 		if (self->macroblock_intra) {
 			plm_sh4_out_put(d, (uint32_t *)coefs, cl);
 		}
