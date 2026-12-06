@@ -1286,6 +1286,7 @@ mpeg_play_result_t mpeg_play_ex(mpeg_player_t *player, const mpeg_cancel_options
 restart:
     sound_stream_reset(player);
     mpeg_upload_frame_wait(player);
+
     player->q_head = 0;
     player->q_count = 0;
     player->q_npend = 0;
